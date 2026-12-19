@@ -225,6 +225,14 @@ const vocabulary = new Set(
   run batch sync export check are at recent latest generated update`.split(/\s+/),
 );
 
+// Safe words alone are not evidence of progress. "No backup available" and
+// "Check the running job" both contain progress words but must still speak.
+const PROGRESS =
+  /\b(?:running|processing|halfway|queued|shortly|usual|normally|available|at the next step)\b/;
+const ABSENCE_CHANGE_OR_OFFER = /\b(?:no|not|nothing|old|removed|changed|can|will)\b/;
+// A clause starting with a verb and an article may be an order. Allow "at the next step".
+const POSSIBLE_ORDER = /(?:^|[.!;:,]|\band\b)\s*(?!at\b)[a-z]+\s+(?:a|the)\b/;
+
 // A status-only projection must not turn "Merged, checkout blank" into just "Merged".
 // Ignore links like Tier 0 and allow a leading thread name. If filtering or
 // truncation could hide news, keep the original local speak decision.
@@ -235,7 +243,12 @@ export function canJudgeUnsure(text: string, title: string) {
   const name = title.trim().toLowerCase();
   const status = name && line.startsWith(name + " ") ? line.slice(name.length) : line;
   const words = status.match(/[a-z]+/g) ?? [];
-  return words.length > 0 && words.every((word) => vocabulary.has(word));
+  return (
+    PROGRESS.test(status) &&
+    !ABSENCE_CHANGE_OR_OFFER.test(line) &&
+    !POSSIBLE_ORDER.test(status) &&
+    words.every((word) => vocabulary.has(word))
+  );
 }
 
 export function jevReadoutBody(input: VoiceReadoutRequest) {
