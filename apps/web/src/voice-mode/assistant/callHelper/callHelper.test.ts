@@ -38,6 +38,8 @@ function setup(
     readonly findThread?: CallHelperActions["findThread"];
     readonly latestReply?: string;
     readonly typed?: CallHelperActions["typed"];
+    readonly newsJudge?: CallHelperActions["newsJudge"];
+    readonly newsCue?: CallHelperActions["newsCue"];
     readonly screen?: CallHelperActions["screen"];
     readonly screenHistory?: CallHelperActions["screenHistory"];
     readonly goBack?: CallHelperActions["goBack"];
@@ -76,6 +78,8 @@ function setup(
       threads: () => listed,
       latestReply: () => extra.latestReply ?? null,
       ...(extra.typed ? { typed: extra.typed } : {}),
+      ...(extra.newsJudge ? { newsJudge: extra.newsJudge } : {}),
+      ...(extra.newsCue ? { newsCue: extra.newsCue } : {}),
       ...(extra.screen ? { screen: extra.screen } : {}),
       ...(extra.screenHistory ? { screenHistory: extra.screenHistory } : {}),
       ...(extra.goBack ? { goBack: extra.goBack } : {}),
@@ -858,6 +862,57 @@ describe("call helper", () => {
     await vi.runAllTicks();
     expect(call.started.map((s) => s.title)).toEqual(["Fence plan"]);
     expect(call.sent.map((s) => s.threadId)).toEqual(["thread-1"]);
+  });
+
+  it.each(["hold_silent", "brief_chime"] as const)(
+    "keeps off-topic progress on the board after %s without another turn",
+    async (decision) => {
+      const newsCue = vi.fn();
+      const judge = vi.fn(async () => decision);
+      const call = setup(
+        ['{work new "porch lamp"} {work new "garden fence"} On it.'],
+        [],
+        undefined,
+        {
+          newsJudge: () => judge,
+          newsCue,
+        },
+      );
+      await call.say("Check the porch lamp and garden fence");
+      call.helper.threadSettled("thread-1", {
+        kind: "done",
+        text: "Spoken: Porch lamp test passed.",
+      });
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(call.helper.requests()[0]).toMatchObject({ state: "done", told: "no" });
+      expect(judge).toHaveBeenCalledOnce();
+      expect(newsCue).toHaveBeenCalledTimes(decision === "brief_chime" ? 1 : 0);
+      expect(call.contexts).toHaveLength(1);
+      expect(call.said).toEqual([]);
+    },
+  );
+
+  it("leaves questions, trouble and the current job with the helper", async () => {
+    const newsJudge = vi.fn();
+    const call = setup(
+      [
+        '{work new "porch lamp"} {work new "garden fence"} {work new "rain chart"} On it.',
+        "{later}",
+      ],
+      [],
+      undefined,
+      { newsJudge },
+    );
+    await call.say("Check the porch lamp, garden fence and rain chart");
+    call.helper.threadSettled("thread-1", {
+      kind: "done",
+      text: "Change it?\nSpoken: Lamp test passed.",
+    });
+    call.helper.threadSettled("thread-2", { kind: "failed", text: "Fence check failed." });
+    call.helper.threadSettled("thread-3", { kind: "done", text: "Spoken: Rain chart updated." });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(newsJudge).not.toHaveBeenCalled();
+    expect(call.contexts).toHaveLength(2);
   });
 
   it("tells a result once, in its own words, at a quiet moment", async () => {

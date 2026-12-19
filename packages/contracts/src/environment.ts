@@ -94,6 +94,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   voiceGoalReceipts: Schema.optionalKey(Schema.Int),
   voiceFastConversation: Schema.optionalKey(Schema.Int),
+  voiceReadoutGate: Schema.optionalKey(Schema.Int),
   /** 1: converse takes `helper: "call"` and returns the reply's own text. */
   voiceCallHelper: Schema.optionalKey(Schema.Int),
   voiceCallHelperVision: Schema.optionalKey(Schema.Int),
