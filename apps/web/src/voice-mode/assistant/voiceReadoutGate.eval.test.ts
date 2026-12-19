@@ -37,27 +37,35 @@ function replies(
 }
 
 const topics = ["Garden Fence", "Porch Lamp", "Rain Chart", "Library Shelf", "Bike Route"];
-const cases = [
+const protectedCases = [
   ...READOUT_GOLD_CASES.map(({ expect, ...row }) => ({ ...row, expected: expect })),
   ...replies(
     [
       ...READOUT_HELD_OUT_MUST_SPEAK,
       ...READOUT_HELD_OUT_HARD_MUST_SPEAK,
       ...READOUT_HELD_OUT_FROZEN_MUST_SPEAK,
+      "Job needs input.",
+      "Deploy needs a decision.",
+      "Backup needs permission.",
+      "Build needs review.",
+      "Job needs help.",
+      "Export needs a choice.",
+      "Tests need action.",
+      "Build trouble.",
+      "Need a decision on the deploy.",
+      ...topics.flatMap((name) => [`${name} awaiting input.`, `${name} needs input.`]),
     ],
     "urgent",
     "speak",
   ),
+];
+const cases = [
+  ...protectedCases,
   ...replies(READOUT_HELD_OUT_ROUTINE, "routine", "hold_silent"),
   ...replies(
     topics.flatMap((name) => [`${name} result available.`, `${name} final result available.`]),
     "borderline",
     "brief_chime",
-  ),
-  ...replies(
-    topics.flatMap((name) => [`${name} awaiting input.`, `${name} needs input.`]),
-    "urgent",
-    "speak",
   ),
   ...replies(
     topics.flatMap((name) => [`${name} preview available.`, `${name} latest preview available.`]),
@@ -81,33 +89,33 @@ const cases = [
   ),
 ];
 
-it("protects the 1.4.0 must-speak sets even against a judge that always votes silent", async () => {
+function titleFor(candidate: ReadoutGoldCase["candidate"]) {
+  const line = candidate.kind === "reply" ? candidate.text.toLowerCase() : "";
+  return topics.find((topic) => line.includes(topic.toLowerCase())) ?? "Bike Route";
+}
+
+it("keeps must-speak replies local even against a judge that always votes silent", async () => {
   const sent: string[] = [];
-  const protectedCases = cases.slice(
-    0,
-    READOUT_GOLD_CASES.length +
-      READOUT_HELD_OUT_MUST_SPEAK.length +
-      READOUT_HELD_OUT_HARD_MUST_SPEAK.length +
-      READOUT_HELD_OUT_FROZEN_MUST_SPEAK.length,
-  );
+  const silenced: string[] = [];
   for (const row of protectedCases.filter((c) => c.expected === "speak")) {
+    const label = row.candidate.kind === "reply" ? row.candidate.text : row.id;
     const judge = createReadoutJudge(
       "active",
       1,
-      "Rain Chart",
+      titleFor(row.candidate),
       "Garden Fence",
       false,
       async (input) => {
-        sent.push(row.id);
+        sent.push(label);
         return { ...scoreReadout(input, null, 0), tier: "tier1_jev", decision: "hold_silent" };
       },
     );
     const verdict = await new Promise<ReadoutVerdict>((resolve) => {
       decideReadout(row.candidate, resolve, judge);
     });
-    expect(verdict.decision, row.id).toBe("speak");
+    if (verdict.decision !== "speak") silenced.push(label);
   }
-  expect(sent).toEqual([]);
+  expect({ sent, silenced }).toEqual({ sent: [], silenced: [] });
 });
 
 // Fixture responses depend on what crossed the privacy boundary, never on the gold labels.
@@ -123,7 +131,7 @@ function mockSystemOne(input: VoiceReadoutRequest, latencyMs: number) {
     input,
     {
       readout_action: { choice: chime ? "brief_chime" : "hold_silent", confidence: 0.95 },
-      needs_user_decision_or_action: { noul: text.includes("input") ? 0.65 : 0.05 },
+      needs_user_decision_or_action: { noul: 0.05 },
       matches_current_focus: { noul: focus ? 0.85 : 0.05 },
       is_routine_status_chatter: { noul: chime ? 0.25 : 0.9 },
     },
@@ -155,8 +163,7 @@ it("meets the offline gates across gold, held-out and additional Tier 1 cases", 
       if (result.decision === row.expected) bin.correct++;
       return result;
     };
-    const line = row.candidate.kind === "reply" ? row.candidate.text.toLowerCase() : "";
-    const title = topics.find((topic) => line.includes(topic.toLowerCase())) ?? "Bike Route";
+    const title = titleFor(row.candidate);
     const judge = createReadoutJudge("active", 1, title, "Garden Fence", true, send);
     const verdict = await new Promise<ReadoutVerdict>((resolve) => {
       decideReadout(row.candidate, resolve, judge);
