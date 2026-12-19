@@ -188,6 +188,14 @@ interface CardReference {
   readonly linked: boolean;
 }
 
+const urlPath = (url: string) => {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return "";
+  }
+};
+
 const unwrap = (target: string) =>
   target.startsWith("<") && target.endsWith(">") ? target.slice(1, -1) : target;
 
@@ -200,7 +208,10 @@ export function cardReferences(
   const add = (label: string, raw: string, linked: boolean) => {
     const target = unwrap(raw.trim());
     if (/^https?:/i.test(target)) {
-      refs.push({ label, path: null, url: target, linked });
+      // A web page with no file of its own (an issue, a PR) is a link, not proof.
+      if (evidenceKind(urlPath(target)) !== null) {
+        refs.push({ label, path: null, url: target, linked });
+      }
       return;
     }
     const path = /^file:/i.test(target) ? markdownDestinationHostPath(target) : target;
@@ -252,14 +263,15 @@ export function bindCardTurn(
   },
 ): BoundCardTurn {
   const refs = cardReferences(card.body, card.links);
-  if (!card.sharedStep && refs.length === 0) {
-    return { entries, context: [], proofMissing: false };
-  }
   const paths = refs.flatMap((ref) => (ref.path === null ? [] : [ref.path]));
   const bound = entries.filter((entry) => {
     const source = sourceOf(entry);
     return source !== null && paths.some((path) => samePath(source, path));
   });
+  // Alone in its step, the step's page or files can only be this card's own.
+  if (!card.sharedStep && bound.length === 0) {
+    return { entries, context: [], proofMissing: false };
+  }
   return {
     entries: bound,
     context: entries.flatMap((entry) => (entry.kind === "text" ? [entry.text] : [])),
@@ -397,7 +409,7 @@ const LINE_LIMIT = 6;
 const PARAGRAPH_LIMIT = 3;
 const BRIEF_LIMIT = 280;
 const WARNING =
-  /^\s*(?:[-*+>]\s+)?(?:\*\*|__)?(?:⚠️?|warning\b|caution\b|important\b|danger\b|heads up\b|do not\b|don't\b|never\b)/i;
+  /^\s*(?:[-*+>]\s+)?(?:\*\*|__)?(?:⚠️?|warning\b|caution\b|important\b|danger\b|heads up\b|do not\b|don't\b|never\b|rollback\b|roll back\b)/i;
 
 /** The note without fenced blocks and quotes: drafts and code never make a note long. */
 function proseOf(body: string) {
@@ -427,8 +439,8 @@ const plainText = (line: string) =>
     .trim();
 
 export interface NoteBrief {
-  /** Whole sentences that say the action and scope, or null when none fits in two lines. */
-  readonly lead: string | null;
+  /** Whole sentences that say the action and scope. */
+  readonly lead: string;
   /** Warning lines kept verbatim above the fold. */
   readonly warnings: ReadonlyArray<string>;
   /** The note's own links, as markdown, so none is hidden behind the fold. */
@@ -476,6 +488,8 @@ export function noteBrief(body: string | null): NoteBrief | null {
     if (next.length > BRIEF_LIMIT) break;
     lead = next;
   }
+  // With no whole sentence that fits, a brief would hide the note's point: show it whole.
+  if (lead === "") return null;
   const links = [...new Set(nonblank.flatMap((line) => line.match(LINK) ?? []))];
-  return { lead: lead === "" ? null : lead, warnings: warnings.slice(0, 3), links };
+  return { lead, warnings: warnings.slice(0, 3), links };
 }
