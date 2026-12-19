@@ -19,7 +19,7 @@ import { readoutTier0, type ReadoutJudge } from "./voiceReadoutGate";
 type Send = (request: VoiceReadoutRequest, signal: AbortSignal) => Promise<VoiceReadoutResult>;
 
 export function createReadoutJudge(
-  mode: VoiceModeSettings["readoutGateMode"],
+  mode: VoiceModeSettings["readoutGateMode"] | "active",
   capability: number | undefined,
   sourceThreadTitle: string,
   currentTopic: string,
@@ -90,7 +90,7 @@ export function cueReadout(
 ) {
   const store = useVoiceModeStore.getState();
   const session = store.sessions[callKey];
-  if (!session || store.settings.readoutGateMode !== "active") return;
+  if (!session) return;
   const line = readoutBriefLine(title);
   store.recordHelperActionCue({ callKey, kind: "readout", title: line });
   if (store.speakerMuted || session.muted) return;

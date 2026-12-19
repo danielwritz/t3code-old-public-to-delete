@@ -64,7 +64,11 @@ export interface VoiceModeSettings {
   readonly replyStyle: VoiceReplyStyle;
   readonly conciseVoiceHint: boolean;
   readonly speakerChimes: boolean;
-  readonly readoutGateMode: "off" | "shadow" | "active";
+  /**
+   * Shadow only scores replies; it never changes what is spoken. Letting JEV silence
+   * replies stays locked until order and trouble lines beside progress words never reach it.
+   */
+  readonly readoutGateMode: "off" | "shadow";
   readonly whisperThinking: boolean;
   readonly perThreadVoice: Readonly<Record<string, VoiceThreadVoiceAssignment>>;
   /** Colour every Thread Voice orb wears; "auto" gives each its own. */
@@ -513,9 +517,7 @@ function sanitizeSettings(raw: unknown): VoiceModeSettings {
     replyStyle,
     conciseVoiceHint: replyStyle !== "off",
     readoutGateMode:
-      obj.readoutGateMode === "active" || obj.readoutGateMode === "shadow"
-        ? obj.readoutGateMode
-        : "off",
+      obj.readoutGateMode === "active" || obj.readoutGateMode === "shadow" ? "shadow" : "off",
     speakerChimes:
       typeof obj.speakerChimes === "boolean"
         ? obj.speakerChimes

@@ -544,7 +544,7 @@ describe("VoiceModeRuntime regressions", () => {
     const judge = vi.fn(async () => "brief_chime" as const);
     const drivers = { ...harness.drivers, playChime, readoutJudge: () => judge };
     const store = useVoiceModeStore.getState();
-    store.updateSettings({ readoutGateMode: "active", speakerChimes: true });
+    store.updateSettings({ speakerChimes: true });
     store.joinThread({ threadRef: refA, title: "Porch Lamp" });
     harness.setProjection(makeProjection({ turnItems: [] }));
     await using screen = await render(<VoiceModeRuntime drivers={drivers} />);
