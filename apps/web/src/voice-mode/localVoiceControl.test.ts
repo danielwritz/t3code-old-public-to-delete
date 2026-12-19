@@ -101,4 +101,40 @@ describe("parseLocalVoiceCommand", () => {
       }),
     ).toBeNull();
   });
+
+  it("reads US speech against a UK-spelled manifest and role words inside synonyms", () => {
+    const shades = [{ id: "heavy", label: "Heavy" }];
+    const paintShop: LocalVoiceControlManifest = {
+      name: "Paint Bench",
+      fields: [
+        { key: "playerTool", role: "self", kind: "tool", values: tools },
+        { key: "partnerTool", role: "opponent", kind: "tool", values: tools },
+        { key: "playerCoat", role: "self", kind: "armour", synonyms: ["my armor"], values: shades },
+        {
+          key: "partnerCoat",
+          role: "opponent",
+          kind: "armour",
+          synonyms: ["their armor"],
+          values: shades,
+        },
+        {
+          key: "playerTint",
+          role: "self",
+          kind: "colour",
+          values: [{ id: "grey", label: "Grey" }],
+        },
+      ],
+    };
+    const read = (text: string) => parseLocalVoiceCommand(text, paintShop);
+    expect(read("Give both the player and the opponent heavy armor and long planks")).toEqual({
+      playerCoat: "heavy",
+      partnerCoat: "heavy",
+      playerTool: "long-plank",
+      partnerTool: "long-plank",
+    });
+    expect(read("Give me heavy armor")).toEqual({ playerCoat: "heavy" });
+    expect(read("Give them heavy armor")).toEqual({ partnerCoat: "heavy" });
+    expect(read("switch my color to gray")).toEqual({ playerTint: "grey" });
+    expect(read("give me heavy armor and fix the colors")).toBeNull();
+  });
 });
