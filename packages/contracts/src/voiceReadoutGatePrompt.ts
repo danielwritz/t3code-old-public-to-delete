@@ -212,17 +212,17 @@ const questions = {
 
 // Never forward arbitrary words, titles, identifiers or history to the external classifier.
 // Project into status vocabulary and compare topic words locally, even for private names.
+// Keep requests and trouble out of this set so even an unsure "Job needs input" speaks locally.
 const vocabulary = new Set(
-  `a the and no not all is has was on to for in now i we can will need needs want choose choice
-  action input required decision review permission ready help waiting trouble blocked stopped
-  problem failure failed errors warnings answer result results available found finished completed
+  `a the and no not all is has was on to for in now i we can will ready
+  answer result results available found finished completed
   done created updated changed saved checked verified passed started queued running working build
   tests checks synced filed pushed merged issue job backup schedule scheduled report progress
   status success healthy clean fixed live daily weekly hourly new nothing changes complete
   fyi thanks plan next step final preview normal processing time usual output
   import about halfway through normally cron ran wrote its behind one other should start shortly
   cleanup removed old files wrapped up indexer deploy version went branch after task refresh
-  run batch sync export check are at recent latest generated update awaiting`.split(/\s+/),
+  run batch sync export check are at recent latest generated update`.split(/\s+/),
 );
 
 // A status-only projection must not turn "Merged, checkout blank" into just "Merged".
