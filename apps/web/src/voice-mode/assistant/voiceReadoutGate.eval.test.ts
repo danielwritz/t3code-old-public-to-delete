@@ -37,6 +37,97 @@ function replies(
 }
 
 const topics = ["Garden Fence", "Porch Lamp", "Rain Chart", "Library Shelf", "Bike Route"];
+// Short replies made entirely of status vocabulary can still require attention.
+const protectedShortReplies = [
+  // Orders
+  "Check the build.",
+  "Check the deploy.",
+  "Check the backup.",
+  "Check the results.",
+  "Run the tests.",
+  "Run the deploy.",
+  "Run the backup.",
+  "Sync the branch.",
+  "Refresh the preview.",
+  "Deploy the branch.",
+  "Start the deploy.",
+  "Update the branch.",
+  "Import the files.",
+  "Export the report.",
+  "Preview the build.",
+  "Next step: check the preview.",
+  "Check the report.",
+  "Check the job.",
+  "Check the export.",
+  "Check the branch.",
+  "Run the job.",
+  "Run the import.",
+  "Run the export.",
+  "Start the build.",
+  "Start the backup.",
+  "Sync the files.",
+  "Update the report.",
+  "Check the running job.",
+  "Run the queued tests.",
+  "Export the available results.",
+  // Offers
+  "We can deploy now.",
+  "We can start the deploy.",
+  "I can run the export.",
+  "Deploy can start now.",
+  "Build can run now.",
+  // Missing output
+  "No backup.",
+  "No output.",
+  "No results.",
+  "No report.",
+  "No progress.",
+  "No answer.",
+  "No deploy.",
+  "Cron wrote nothing.",
+  "Backup wrote nothing.",
+  "Export wrote nothing.",
+  "Build has no output.",
+  "Backup has no files.",
+  "Report has no results.",
+  "No results available.",
+  "No backup available.",
+  "No report available.",
+  "No output available.",
+  "No usual output.",
+  "Nothing available.",
+  "No preview available.",
+  "No build available.",
+  // Late or stale
+  "Job behind.",
+  "Deploy is behind.",
+  "Backup is behind.",
+  "Job is behind schedule.",
+  "Backup is old.",
+  "Report is old.",
+  "Checks are old.",
+  "Old report available.",
+  "Old backup available.",
+  "Old results available.",
+  // Removed
+  "Backup removed.",
+  "Files removed.",
+  "Branch removed.",
+  "Tests removed.",
+  "Checks removed.",
+  "Job removed.",
+  // Changes
+  "Plan changed.",
+  "Schedule changed.",
+  "Version changed.",
+  "Deploy changed.",
+  "Available results changed.",
+  "Available preview changed.",
+  // Other news
+  "Nothing found.",
+  "Build ready, deploy next.",
+];
+
 const protectedCases = [
   ...READOUT_GOLD_CASES.map(({ expect, ...row }) => ({ ...row, expected: expect })),
   ...replies(
@@ -44,6 +135,7 @@ const protectedCases = [
       ...READOUT_HELD_OUT_MUST_SPEAK,
       ...READOUT_HELD_OUT_HARD_MUST_SPEAK,
       ...READOUT_HELD_OUT_FROZEN_MUST_SPEAK,
+      ...protectedShortReplies,
       "Job needs input.",
       "Deploy needs a decision.",
       "Backup needs permission.",
@@ -75,6 +167,7 @@ const cases = [
   ...replies(
     topics.flatMap((name) => [
       `${name} job running at https://private.example/test.`,
+      `${name} job is queued behind one other job.`,
       `${name} job is halfway through.`,
       `${name} sync is processing normally now.`,
       `${name} cron wrote its usual output.`,
@@ -115,7 +208,8 @@ it("keeps must-speak replies local even against a judge that always votes silent
     });
     if (verdict.decision !== "speak") silenced.push(label);
   }
-  expect({ sent, silenced }).toEqual({ sent: [], silenced: [] });
+  expect(sent, `${sent.length} sent, ${silenced.length} silenced`).toEqual([]);
+  expect(silenced).toEqual([]);
 });
 
 // Fixture responses depend on what crossed the privacy boundary, never on the gold labels.
