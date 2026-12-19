@@ -642,6 +642,12 @@ export function VoiceSettingsPopover(props: {
                   }
                 />
               ) : null}
+              <ToggleRow
+                label={gt`Local voice control`}
+                description={gt`On a call, short spoken commands can go to a lab page you turned on, on this PC only.`}
+                checked={settings.localVoiceControlEnabled}
+                onCheckedChange={(checked) => updateSettings({ localVoiceControlEnabled: checked })}
+              />
               {fastConversationSupported &&
               settings.fastConversation &&
               availableVoices.length > 0 ? (

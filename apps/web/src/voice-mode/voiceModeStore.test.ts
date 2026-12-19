@@ -400,6 +400,14 @@ describe("useVoiceModeStore", () => {
     expect(loadStoredVoiceModeSettings().screenSight).toBe(true);
   });
 
+  it("has Local voice control on by default, also for older saved settings, and off stays off", () => {
+    expect(DEFAULT_VOICE_MODE_SETTINGS.localVoiceControlEnabled).toBe(true);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ttsSpeed: 1.1 }));
+    expect(loadStoredVoiceModeSettings().localVoiceControlEnabled).toBe(true);
+    useVoiceModeStore.getState().updateSettings({ localVoiceControlEnabled: false });
+    expect(loadStoredVoiceModeSettings().localVoiceControlEnabled).toBe(false);
+  });
+
   it("waits 1.5s of silence by default and moves both old defaults up", () => {
     expect(DEFAULT_VOICE_MODE_SETTINGS.silenceMs).toBe(1_500);
     const store = () => useVoiceModeStore.getState();

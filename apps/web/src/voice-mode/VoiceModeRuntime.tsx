@@ -78,6 +78,11 @@ import { createVoiceToneTracker } from "./voiceTone";
 import { voiceCallContextNote } from "./voiceMessageFormat";
 import { dispatchVoiceUtterance } from "./voiceTurnDispatch";
 import { appScreenSightDriver } from "./screenSight/screenSightApp";
+import {
+  createLocalVoiceLab,
+  localVoiceLabConnectedLine,
+  type LocalVoiceLab,
+} from "./localVoiceControlClient";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { resolveDraftFirstSend } from "../lib/draftFirstSend";
 
@@ -132,6 +137,8 @@ export interface VoiceRuntimeDrivers {
   ) => Pick<FastConversation, "sync" | "converse" | "dispose" | "has" | "takeHandoffContext">;
   /** Screen Sight v2 call lifecycle and mid-speech partial tap driver. */
   readonly screenSight: typeof appScreenSightDriver;
+  /** The opt-in local lab bridge (127.0.0.1:5249); tests pass a fake so none reach the port. */
+  readonly localVoiceLab: LocalVoiceLab;
 }
 
 const DEFAULT_RUNTIME_DRIVERS: VoiceRuntimeDrivers = {
@@ -148,7 +155,29 @@ const DEFAULT_RUNTIME_DRIVERS: VoiceRuntimeDrivers = {
   probeLocalKokoro: probeLocalKokoroTts,
   createFastConversation: createAppFastConversation,
   screenSight: appScreenSightDriver,
+  localVoiceLab: createLocalVoiceLab(),
 };
+
+/** One short app line on a call (the mic's call when none is named); a muted call only captions it. */
+function sayOnCall(
+  queue: VoiceRuntimeDrivers["narrationQueue"],
+  threadKey: string | null,
+  text: string,
+): void {
+  const store = useVoiceModeStore.getState();
+  const key = threadKey ?? store.micTargetKey ?? store.sessionOrder[0] ?? null;
+  const session = key ? store.sessions[key] : undefined;
+  if (!key || !session) return;
+  queue.enqueue({
+    threadKey: key,
+    threadTitle: session.title,
+    environmentId: session.threadRef.environmentId,
+    text,
+    priority: "high",
+    announceSpeaker: false,
+    speaker: "window",
+  });
+}
 
 /** Kokoro takes a few seconds to load on the GPU; one more look after this long. */
 const KOKORO_LOADING_RETRY_MS = 4_000;
@@ -850,6 +879,16 @@ function createVoiceUtteranceQueue(initial: {
                 refs.openThreadOnScreen.current,
                 refs.goBackOnScreen.current,
               ),
+            ...(store.settings.localVoiceControlEnabled && drivers.localVoiceLab.connected()
+              ? {
+                  localLab: async (words: string) => {
+                    const line = await drivers.localVoiceLab.handle(words);
+                    if (line === null) return false;
+                    if (!abort.signal.aborted) sayOnCall(drivers.narrationQueue, threadKey, line);
+                    return true;
+                  },
+                }
+              : {}),
             ...(store.settings.fastConversation && refs.fastConversation.current?.has(threadKey)
               ? {
                   converse: (transcript: string) => {
@@ -885,6 +924,11 @@ function createVoiceUtteranceQueue(initial: {
           });
 
           if (abort.signal.aborted) continue;
+          if (useVoiceModeStore.getState().settings.localVoiceControlEnabled) {
+            drivers.localVoiceLab.probeSoon((name) =>
+              sayOnCall(drivers.narrationQueue, null, localVoiceLabConnectedLine(name)),
+            );
+          }
           traceCall(next.targetKey, result ? "sent" : "cancel", next.utterance);
           const latestStore = useVoiceModeStore.getState();
           const capturingNow =
@@ -1145,6 +1189,7 @@ export function VoiceModeRuntime(
   const fastConversationOn = useVoiceModeStore((s) => s.settings.fastConversation);
   const callHelper = useVoiceModeStore((s) => s.settings.callHelper);
   const screenSightOn = useVoiceModeStore((s) => s.settings.screenSight);
+  const localVoiceControlOn = useVoiceModeStore((s) => s.settings.localVoiceControlEnabled);
   const serverConfigs = useServerConfigs();
 
   const providersByEnv = useEnvironmentProviders();
@@ -1393,6 +1438,21 @@ export function VoiceModeRuntime(
       });
     }
   }, [activeCount, activeScreenSightCallId, activeScreenSightTitle, driversRef, screenSightOn]);
+
+  const callActive = activeCount > 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the opt-in loopback lab bridge once when a call starts or the setting turns on
+  useEffect(() => {
+    const lab = driversRef.current.localVoiceLab;
+    if (!callActive || !localVoiceControlOn) {
+      lab.reset();
+      return;
+    }
+    void lab.probe().then((name) => {
+      if (name) {
+        sayOnCall(driversRef.current.narrationQueue, null, localVoiceLabConnectedLine(name));
+      }
+    });
+  }, [callActive, driversRef, localVoiceControlOn]);
 
   // Abort everything on full runtime unmount.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cleans up pending voice dispatches on unmount

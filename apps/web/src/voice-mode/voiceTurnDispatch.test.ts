@@ -27,6 +27,7 @@ function send(
   words: string,
   outcome: "answered" | "handoff" | "failed" | null,
   openThread?: (transcript: string) => boolean,
+  localLab?: (transcript: string) => Promise<boolean>,
 ): Promise<{
   readonly sent: string[];
   readonly taken: string[];
@@ -62,6 +63,7 @@ function send(
           },
         }),
     ...(openThread ? { openThread } : {}),
+    ...(localLab ? { localLab } : {}),
     drivers: {
       startTurn: async (input) => {
         sent.push(input.input.message.text);
@@ -140,6 +142,21 @@ describe("voice turn dispatch with the fast helper", () => {
 
     const passed = await send("the porch lamp flickers", "handoff", open);
     expect(passed.asked).toEqual(["the porch lamp flickers"]);
+    expect(passed.sent).toHaveLength(1);
+  });
+
+  it("lets a connected local lab take finished words before the fast helper, else passes them on", async () => {
+    const heard: string[] = [];
+    const lab = async (transcript: string) => {
+      heard.push(transcript);
+      return transcript.startsWith("give me");
+    };
+    const taken = await send("give me a long plank", "handoff", undefined, lab);
+    expect(taken).toMatchObject({ asked: [], sent: [], taken: [], result: null });
+
+    const passed = await send("the plank grip feels loose", "handoff", undefined, lab);
+    expect(heard).toEqual(["give me a long plank", "the plank grip feels loose"]);
+    expect(passed.asked).toEqual(["the plank grip feels loose"]);
     expect(passed.sent).toHaveLength(1);
   });
 
