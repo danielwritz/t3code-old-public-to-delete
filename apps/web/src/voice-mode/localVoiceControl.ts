@@ -157,6 +157,39 @@ const NUMBER_WORDS: Readonly<Record<string, number>> = {
 };
 const COUNT_JOINERS = new Set(["to", "of", "at", "is"]);
 
+/** Speech-to-text writes US spelling while a manifest may use UK spelling: both sides read as US. */
+const US_SPELLING: Readonly<Record<string, string>> = {
+  armour: "armor",
+  colour: "color",
+  behaviour: "behavior",
+  honour: "honor",
+  favour: "favor",
+  flavour: "flavor",
+  harbour: "harbor",
+  humour: "humor",
+  labour: "labor",
+  neighbour: "neighbor",
+  rumour: "rumor",
+  vapour: "vapor",
+  grey: "gray",
+  centre: "center",
+  metre: "meter",
+  theatre: "theater",
+  fibre: "fiber",
+  defence: "defense",
+  offence: "offense",
+  licence: "license",
+  tyre: "tire",
+  plough: "plow",
+  aluminium: "aluminum",
+  jewellery: "jewelry",
+};
+
+function usSpelling(word: string): string {
+  const plural = word.endsWith("s") ? US_SPELLING[word.slice(0, -1)] : undefined;
+  return plural ? `${plural}s` : (US_SPELLING[word] ?? word);
+}
+
 function words(text: string): string[] {
   return (
     text
@@ -164,8 +197,11 @@ function words(text: string): string[] {
       .replace(/[\u2018\u2019]/g, "'")
       .replace(/[-_]/g, " ")
       .match(/[a-z0-9']+/g) ?? []
-  );
+  ).map(usSpelling);
 }
+
+/** "my armor" also names its kind as plain "armor"; the role word is read on its own. */
+const OWNER_WORDS = new Set(["my", "their", "your", "his", "her", "its", "our", "the", "a", "an"]);
 
 /** Spoken plurals: "planks" / "vests" / "enemies" all match their singular phrase word. */
 function sameWord(heard: string, word: string): boolean {
@@ -241,7 +277,9 @@ function buildVocabulary(manifest: LocalVoiceControlManifest): Vocabulary {
   const addKindWords = (target: string, field: LocalVoiceControlField) => {
     const list = kindWords.get(target) ?? [];
     for (const phrase of [field.kind, ...(field.synonyms ?? [])].map(words)) {
+      const start = phrase.findIndex((word) => !OWNER_WORDS.has(word));
       if (phrase.length > 0) list.push(phrase);
+      if (start > 0) list.push(phrase.slice(start));
     }
     kindWords.set(target, list);
   };
