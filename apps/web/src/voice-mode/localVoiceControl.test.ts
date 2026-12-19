@@ -48,6 +48,63 @@ describe("parseLocalVoiceCommand", () => {
     expect(parse("make them fight back")).toEqual({ partnerMode: "active" });
     expect(parse("set them passive")).toEqual({ partnerMode: "passive" });
     expect(parse("Okay, can you give me a plank")).toEqual({ playerTool: "long-plank" });
+    expect(parse("I want a long plank")).toEqual({ playerTool: "long-plank" });
+    expect(parse("make opponents idle")).toEqual({ partnerMode: "passive" });
+    expect(parse("set passive")).toEqual({ partnerMode: "passive" });
+  });
+
+  it("uses the manifest for refills and scene changes relative to the speaker", () => {
+    const bench: LocalVoiceControlManifest = {
+      name: "Workshop Bench",
+      fields: [
+        {
+          key: "stock",
+          role: "self",
+          kind: "ammo",
+          values: [{ id: "full", label: "Supplies", aliases: ["more supplies"] }],
+        },
+        {
+          key: "structure",
+          role: "mode",
+          kind: "structure",
+          values: [{ id: "shed", label: "Building", aliases: ["building in front of"] }],
+        },
+        {
+          key: "area",
+          role: "mode",
+          kind: "location",
+          values: [{ id: "next", label: "New map" }],
+        },
+        {
+          key: "pace",
+          role: "mode",
+          kind: "behavior",
+          synonyms: ["opponent behavior"],
+          values: [{ id: "idle", label: "Idle" }],
+        },
+      ],
+    };
+    const read = (text: string) => parseLocalVoiceCommand(text, bench);
+    for (const text of [
+      "refill my supplies",
+      "re-fill my supplies",
+      "re fill my supplies",
+      "give me more supplies",
+    ]) {
+      expect(read(text), text).toEqual({ stock: "full" });
+    }
+    expect(read("spawn a building in front of me")).toEqual({ structure: "shed" });
+    expect(read("put me on a new map")).toEqual({ area: "next" });
+    expect(read("make opponents idle")).toEqual({ pace: "idle" });
+    for (const text of [
+      "set me to idle",
+      "can you refill my supplies?",
+      "don't refill my supplies",
+      "for example refill my supplies",
+      "what if I put me on a new map",
+    ]) {
+      expect(read(text), text).toBeNull();
+    }
   });
 
   it("reads compound commands for both roles and mixed clauses into one patch", () => {
@@ -76,6 +133,9 @@ describe("parseLocalVoiceCommand", () => {
       "",
       "   ",
       "give me a long plank?",
+      "I have a long plank",
+      "I use the plank",
+      "set me to idle",
       "can you tell me what the long plank does",
       "should I use the spear",
       "what if they fight back",
@@ -133,6 +193,7 @@ describe("parseLocalVoiceCommand", () => {
       partnerTool: "long-plank",
     });
     expect(read("Give me heavy armor")).toEqual({ playerCoat: "heavy" });
+    expect(read("I'd like heavy armor")).toEqual({ playerCoat: "heavy" });
     expect(read("Give them heavy armor")).toEqual({ partnerCoat: "heavy" });
     expect(read("switch my color to gray")).toEqual({ playerTint: "grey" });
     expect(read("give me heavy armor and fix the colors")).toBeNull();

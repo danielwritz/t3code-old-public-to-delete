@@ -1289,7 +1289,8 @@ describe("Voice clip stitching", () => {
 
   it("announces a connected local lab once, lets it take a command, and sends other words on", async () => {
     using harness = stitchHarness({ graceMs: 0 });
-    const heard = ["Give me a long plank.", "The plank grip feels loose."];
+    const heard = ["Give me a long plank.", "The plank grip feels loose.", "Give me a plank."];
+    const lateReply = Promise.withResolvers<string>();
     const sent: string[] = [];
     const commands: unknown[] = [];
     harness.dispatchSpy.mockImplementation((utterance, context) =>
@@ -1310,12 +1311,13 @@ describe("Voice clip stitching", () => {
             key: "playerTool",
             role: "self",
             kind: "tool",
-            values: [{ id: "long-plank", label: "Long plank" }],
+            values: [{ id: "long-plank", label: "Long plank", aliases: ["plank"] }],
           },
         ],
       }),
       command: async (patch) => {
         commands.push(patch);
+        if (commands.length === 2) return { ok: true, spoken: await lateReply.promise };
         return { ok: true, spoken: "Long plank ready." };
       },
     };
@@ -1351,6 +1353,21 @@ describe("Voice clip stitching", () => {
     expect(sent[0]).toMatch(/^The plank grip feels loose\./);
     expect(spoken().filter((line) => line.includes("connected for voice control"))).toHaveLength(1);
     expect(spoken()).toContain("Long plank ready.");
+
+    await act(async () => {
+      harness.mic().onSpeechStart(false, [new Float32Array(1_600)]);
+      harness.mic().onUtterance(makeUtterance(3));
+    });
+    await vi.waitFor(() => expect(commands).toHaveLength(2));
+    await act(async () => {
+      useVoiceModeStore.getState().leaveThread(keyA);
+    });
+    await act(async () => {
+      lateReply.resolve("Late reply.");
+      await harness.dispatchSpy.mock.results.at(-1)?.value;
+    });
+    expect(spoken()).not.toContain("Late reply.");
+    expect(sent).toHaveLength(1);
   });
 
   it("sends at once in push-to-talk or with Stitch pauses off", async () => {
