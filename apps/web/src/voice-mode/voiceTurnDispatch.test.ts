@@ -160,6 +160,49 @@ describe("voice turn dispatch with the fast helper", () => {
     expect(passed.sent).toHaveLength(1);
   });
 
+  it("falls back to audio once when a connected lab cannot get a transcript", async () => {
+    const abort = new AbortController();
+    const upload = vi.fn(async () => ({ id: "clip", name: "clip.wav", type: "file" }) as never);
+    const startTurn = vi.fn(async () => {});
+    const localLab = vi.fn(async () => true);
+    const transcribeInBackground = vi.fn(async () => null);
+    const transcribe = vi.fn(async () => {
+      throw new Error("No speech model");
+    });
+    const context: VoiceDispatchContext = {
+      threadRef,
+      modelSelection: createModelSelection(ProviderInstanceId.make("bench"), "audio"),
+      runtimeMode: null,
+      threadRunning: false,
+      providers: [
+        { instanceId: "bench", models: [{ slug: "audio", supportsAudioInput: true }] },
+      ] as never,
+      inputMode: "auto",
+      conciseVoiceHint: false,
+      localLab,
+      signal: abort.signal,
+      drivers: {
+        uploadWav: upload,
+        startTurn,
+        transcribe,
+        transcribeInBackground,
+        newMessageId: () => "audio-turn" as never,
+      },
+    };
+    const speak = () => dispatchVoiceUtterance(utterance as CapturedVoiceUtterance, context);
+    await expect(speak()).resolves.toMatchObject({ route: "direct-audio" });
+    expect(transcribe).toHaveBeenCalledOnce();
+    expect(transcribeInBackground).not.toHaveBeenCalled();
+    expect(localLab).not.toHaveBeenCalled();
+    transcribe.mockImplementationOnce(async () => {
+      abort.abort();
+      throw new Error("Call ended");
+    });
+    await expect(speak()).resolves.toBeNull();
+    expect(upload).toHaveBeenCalledOnce();
+    expect(startTurn).toHaveBeenCalledOnce();
+  });
+
   it("sends a call without the fast helper exactly as before", async () => {
     const { sent, result } = await send("water the garden at six", null);
     expect(sent).toEqual([`water the garden at six\n\n${BRIEF_VOICE_TEXT_HINT}`]);

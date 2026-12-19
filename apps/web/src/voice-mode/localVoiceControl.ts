@@ -74,6 +74,8 @@ const VERBS: ReadonlyArray<Words> = [
   ["set"],
   ["make"],
   ["spawn"],
+  ["refill"],
+  ["re", "fill"],
   ["use"],
   ["arm"],
   ["dress"],
@@ -348,8 +350,7 @@ function commandStart(tokens: Words): number {
   }
   if (longestMatch(tokens, at, VERBS, true) > 0) return at;
   if (QUESTION_START.has(tokens[at] ?? "")) reject();
-  // "I want …" / "I'd like …"
-  if (tokens[at] === "i" && longestMatch(tokens, at + 1, VERBS, true) > 0) return at;
+  if (tokens[at] === "i" && tokens[at + 1] === "want") return at;
   return reject();
 }
 
@@ -471,6 +472,17 @@ function parseSentence(
       const field = vocab.modeFields.find((candidate) => `mode:${candidate.key}` === target);
       const value = field ? findValue(field, mention.phrase) : null;
       if (!field || value === null) reject();
+      // Scene modes can use the speaker as a landmark, as in "in front of me".
+      if (heardRoles?.has("self") && !heardRoles.has("opponent")) {
+        const opponentMode =
+          field.kind === "mode" ||
+          vocab.kindWords
+            .get(target)
+            ?.some((phrase) =>
+              phrase.some((_, index) => longestMatch(phrase, index, OPPONENT_WORDS) > 0),
+            );
+        if (opponentMode) reject();
+      }
       put(field.key, value);
       continue;
     }

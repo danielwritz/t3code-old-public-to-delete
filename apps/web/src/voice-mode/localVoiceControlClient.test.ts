@@ -46,6 +46,7 @@ const hung = (_input: RequestInfo | URL, init?: RequestInit) =>
   });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -60,6 +61,51 @@ describe("local voice control client", () => {
     const headers = new Headers(bridge.requests[0]?.init?.headers);
     expect(headers.get("X-T3-Voice-Control")).toBe("1");
     expect(JSON.parse(String(bridge.requests[0]?.init?.body))).toEqual({ op: "manifest" });
+  });
+
+  it("bounds spoken text and sends neither credentials nor a referrer", async () => {
+    const bridge = fakeBridge(
+      json({ ...MANIFEST, name: "  Bench\n\t\u0000" + "a".repeat(80) }),
+      json({ ok: true, spoken: "Ready\r\n\u0007" + "b".repeat(240) }),
+    );
+    const client = createLocalVoiceControlClient(bridge.fetch);
+    expect((await client.manifest())?.name).toBe("Bench " + "a".repeat(54));
+    await expect(client.command({ playerTool: "long-plank" })).resolves.toEqual({
+      ok: true,
+      spoken: "Ready " + "b".repeat(194),
+    });
+    for (const { init } of bridge.requests) {
+      expect(init).toMatchObject({
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        redirect: "error",
+      });
+    }
+  });
+
+  it("only uses browser fetch from desktop or a loopback page", async () => {
+    const fetch = vi.fn(json(MANIFEST));
+    vi.stubGlobal("fetch", fetch);
+    const client = createLocalVoiceControlClient();
+    const location = new URL("https://workshop.example");
+    vi.stubGlobal("window", { location });
+    await expect(client.manifest()).resolves.toBeNull();
+    await expect(client.command({ playerTool: "long-plank" })).resolves.toMatchObject({
+      reason: "disconnected",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    for (const url of [
+      "http://127.0.0.1:8080",
+      "https://localhost",
+      "http://[::1]",
+      "file:///index.html",
+      "t3code://app",
+    ]) {
+      vi.stubGlobal("window", { location: new URL(url) });
+      expect((await client.manifest())?.name, url).toBe(MANIFEST.name);
+    }
+    vi.stubGlobal("window", { location, desktopBridge: {} });
+    expect((await client.manifest())?.name).toBe(MANIFEST.name);
   });
 
   it("reads a closed port, a 409 and an off lab as not connected", async () => {

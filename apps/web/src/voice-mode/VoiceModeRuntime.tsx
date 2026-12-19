@@ -890,7 +890,11 @@ function createVoiceUtteranceQueue(initial: {
                   localLab: async (words: string) => {
                     const line = await drivers.localVoiceLab.handle(words);
                     if (line === null) return false;
-                    if (!abort.signal.aborted) sayOnCall(drivers.narrationQueue, threadKey, line);
+                    if (abort.signal.aborted) {
+                      traceCall(threadKey, "cancel", next.utterance, "lab reply after cancel");
+                      return false;
+                    }
+                    sayOnCall(drivers.narrationQueue, threadKey, line);
                     return true;
                   },
                 }

@@ -65,6 +65,7 @@ export type VoiceBackgroundTranscriber = (input: {
 }) => Promise<string | null>;
 
 export interface VoiceDispatchDrivers {
+  readonly transcribe: typeof transcribeViaT3;
   readonly uploadWav: typeof uploadVoiceWavAttachment;
   readonly startTurn: (input: StartTurnInput, fallbackMessage: string) => Promise<void>;
   readonly transcribeInBackground: VoiceBackgroundTranscriber;
@@ -103,7 +104,7 @@ export interface VoiceDispatchContext {
   readonly openThread?: (transcript: string) => boolean;
   /**
    * Set only while a local lab is connected: true when the lab took the finished words (or
-   * said why not), so no thread gets them. Its call always transcribes.
+   * said why not), so no thread gets them. Direct audio remains available if STT fails.
    */
   readonly localLab?: (transcript: string) => Promise<boolean>;
   readonly signal?: AbortSignal;
@@ -285,6 +286,7 @@ const transcribeVoiceClipInBackground: VoiceBackgroundTranscriber = async (input
 };
 
 const DEFAULT_DISPATCH_DRIVERS: VoiceDispatchDrivers = {
+  transcribe: transcribeViaT3,
   uploadWav: uploadVoiceWavAttachment,
   startTurn: withScreenSightStartTurn(startTurnViaAtom),
   transcribeInBackground: transcribeVoiceClipInBackground,
@@ -353,9 +355,8 @@ export async function dispatchVoiceUtterance(
   });
 
   // The conversation model reads words, so a call using it always transcribes.
-  const useDirectAudio =
+  const canUseDirectAudio =
     !context.converse &&
-    !context.localLab &&
     capability.supported &&
     (context.inputMode === "direct-audio" || context.inputMode === "auto");
 
@@ -367,7 +368,28 @@ export async function dispatchVoiceUtterance(
   const dispatchMode = context.threadRunning ? "steer" : "queue";
   const runtimeMode = context.runtimeMode ?? DEFAULT_RUNTIME_MODE;
 
-  if (useDirectAudio) {
+  let transcribed: Awaited<ReturnType<typeof transcribeViaT3>> | null = null;
+  if (!canUseDirectAudio || context.localLab) {
+    const streamed = await context.liveStream?.finish(context.signal);
+    if (streamed) {
+      transcribed = { text: streamed.text, route: "local-stt", label: streamed.routeLabel };
+    } else {
+      context.onStatus?.("Transcribing…");
+      try {
+        transcribed = await drivers.transcribe({
+          environmentId: context.threadRef.environmentId,
+          pcm16k: utterance.pcm16k,
+          ...(context.cloudSpeechProvider ? { preferredCloud: context.cloudSpeechProvider } : {}),
+          ...(context.cloudSpeechModel ? { preferredCloudModel: context.cloudSpeechModel } : {}),
+          ...(context.signal ? { signal: context.signal } : {}),
+        });
+      } catch (error) {
+        if (!canUseDirectAudio) throw error;
+      }
+    }
+  }
+  if (context.signal?.aborted) return null;
+  if (!transcribed) {
     context.onStatus?.(`Uploading audio to ${capability.providerLabel}…`);
     const messageId = drivers.newMessageId();
     noteVoiceSentMessage(scopedThreadKey(context.threadRef), messageId);
@@ -388,13 +410,11 @@ export async function dispatchVoiceUtterance(
       attachmentId: attachment.id,
       attachmentName: attachment.name,
     };
-    // The words come later and never hold up the clip: the turn starts right away.
-    const background = startBackgroundTranscript({
-      drivers,
-      keys: transcriptKeys,
-      utterance,
-      context,
-    });
+    // A connected lab already tried both live and batch transcription.
+    const background = context.localLab
+      ? null
+      : startBackgroundTranscript({ drivers, keys: transcriptKeys, utterance, context });
+    if (!background) useVoiceTranscriptStore.getState().setUnavailableTranscript(transcriptKeys);
     const text = withScreenThreadNote(
       directAudioPromptForStyle(replyStyle),
       currentScreenThreadNote(context.threadRef),
@@ -425,7 +445,7 @@ export async function dispatchVoiceUtterance(
         resolve: drivers.resolveDraft,
       });
     } catch (error) {
-      background.abort();
+      background?.abort();
       throw error;
     }
     return {
@@ -433,34 +453,6 @@ export async function dispatchVoiceUtterance(
       transcript: `Voice clip (${(utterance.durationMs / 1000).toFixed(1)}s)`,
       routeLabel: capability.providerLabel,
     };
-  }
-
-  let transcribed: {
-    readonly text: string;
-    readonly route: "local-stt" | "cloud-stt";
-    readonly label: string;
-  } | null = null;
-
-  if (context.liveStream) {
-    const streamed = await context.liveStream.finish(context.signal);
-    if (streamed !== null) {
-      transcribed = {
-        text: streamed.text,
-        route: "local-stt",
-        label: streamed.routeLabel,
-      };
-    }
-  }
-
-  if (!transcribed) {
-    context.onStatus?.("Transcribing…");
-    transcribed = await transcribeViaT3({
-      environmentId: context.threadRef.environmentId,
-      pcm16k: utterance.pcm16k,
-      ...(context.cloudSpeechProvider ? { preferredCloud: context.cloudSpeechProvider } : {}),
-      ...(context.cloudSpeechModel ? { preferredCloudModel: context.cloudSpeechModel } : {}),
-      ...(context.signal ? { signal: context.signal } : {}),
-    });
   }
 
   if (!transcribed.text) {

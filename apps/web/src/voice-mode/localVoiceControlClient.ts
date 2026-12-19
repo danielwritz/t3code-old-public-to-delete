@@ -9,6 +9,7 @@ import {
   type LocalVoiceControlPatch,
   parseLocalVoiceCommand,
 } from "./localVoiceControl";
+import { loopbackOrigin } from "./recording/playbackReference";
 
 export const LOCAL_VOICE_CONTROL_URL = "http://127.0.0.1:5249/__voice-control";
 const PROBE_TIMEOUT_MS = 250;
@@ -20,16 +21,39 @@ type LocalVoiceCommandResult =
   | { readonly ok: true; readonly spoken: string | null }
   | { readonly ok: false; readonly reason: "disconnected" | "unconfirmed" };
 
+function canReachLab(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean(
+    window.desktopBridge ||
+    window.location.protocol === "t3code:" ||
+    window.location.protocol === "file:" ||
+    loopbackOrigin(window.location.href),
+  );
+}
+
+function spokenText(value: unknown, limit: number): string {
+  if (typeof value !== "string") return "";
+  const line = value.replace(/[\s\p{Cc}]+/gu, " ").trim();
+  return line
+    .slice(0, limit)
+    .replace(/\p{Cs}$/u, "")
+    .trimEnd();
+}
+
 async function post(
-  fetchImpl: typeof globalThis.fetch,
+  fetchImpl: typeof globalThis.fetch | undefined,
   body: unknown,
   timeoutMs: number,
 ): Promise<{ readonly status: number; readonly json: unknown } | "timeout" | null> {
+  if (!fetchImpl && !canReachLab()) return null;
   const abort = new AbortController();
   const timer = globalThis.setTimeout(() => abort.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(LOCAL_VOICE_CONTROL_URL, {
+    const response = await (fetchImpl ?? globalThis.fetch)(LOCAL_VOICE_CONTROL_URL, {
       method: "POST",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
       headers: { "Content-Type": "application/json", "X-T3-Voice-Control": "1" },
       body: JSON.stringify(body),
       signal: abort.signal,
@@ -77,7 +101,7 @@ export interface LocalVoiceControlClient {
 }
 
 export function createLocalVoiceControlClient(
-  fetchImpl: typeof globalThis.fetch = (...args) => globalThis.fetch(...args),
+  fetchImpl?: typeof globalThis.fetch,
 ): LocalVoiceControlClient {
   return {
     manifest: async () => {
@@ -85,11 +109,10 @@ export function createLocalVoiceControlClient(
       if (reply === null || reply === "timeout" || reply.status !== 200) return null;
       const json = reply.json;
       if (!isRecord(json) || json.ok !== true || json.connected !== true) return null;
-      if (typeof json.name !== "string" || !json.name.trim() || !Array.isArray(json.fields)) {
-        return null;
-      }
+      const name = spokenText(json.name, 60);
+      if (!name || !Array.isArray(json.fields)) return null;
       const fields = json.fields.flatMap((field) => readField(field) ?? []);
-      return fields.length > 0 ? { name: json.name.trim(), fields } : null;
+      return fields.length > 0 ? { name, fields } : null;
     },
     command: async (patch) => {
       const reply = await post(fetchImpl, { op: "command", patch }, COMMAND_TIMEOUT_MS);
@@ -101,7 +124,7 @@ export function createLocalVoiceControlClient(
         return { ok: false, reason: "unconfirmed" };
       }
       if (json.connected === false) return { ok: false, reason: "disconnected" };
-      const spoken = typeof json.spoken === "string" ? json.spoken.trim() : "";
+      const spoken = spokenText(json.spoken, 200);
       return { ok: true, spoken: spoken || null };
     },
   };
