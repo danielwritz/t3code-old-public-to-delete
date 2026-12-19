@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { act, fakeTimers, render } from "../../test/render";
 import { useScreenThreadStore } from "../screenThread/screenThreadState";
 import { moveVoiceCallBySpeech } from "./voiceCallIntents";
+import { createLocalVoiceLab, type LocalVoiceControlClient } from "./localVoiceControlClient";
 import { SECOND_LOOK_HEADER } from "./assistant/callHelper/callHelperSecondLook";
 import { DIRECT_AUDIO_BRIEF_PROMPT } from "./voiceMessageFormat";
 import type { VoiceMicCaptureConfig } from "./voiceMicCapture";
@@ -88,8 +89,12 @@ function createTestHarness() {
     readConnection: () => null,
     readTranscriptionDestination: () => ({}),
     playChime: () => {},
-    // Never reach the real local voice server from a test.
+    // Never reach the real local voice server or local lab bridge from a test.
     probeLocalKokoro: async () => ({ available: false, loading: false }),
+    localVoiceLab: createLocalVoiceLab({
+      manifest: async () => null,
+      command: async () => ({ ok: false, reason: "disconnected" }),
+    }),
     createMicCapture: (config) => {
       micConfig = config;
       return {
@@ -1280,6 +1285,72 @@ describe("Voice clip stitching", () => {
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toMatch(/^thread-b: Plant the tulips\./);
     expect(sent.join("\n")).not.toMatch(/Move this call/);
+  });
+
+  it("announces a connected local lab once, lets it take a command, and sends other words on", async () => {
+    using harness = stitchHarness({ graceMs: 0 });
+    const heard = ["Give me a long plank.", "The plank grip feels loose."];
+    const sent: string[] = [];
+    const commands: unknown[] = [];
+    harness.dispatchSpy.mockImplementation((utterance, context) =>
+      dispatchVoiceUtterance(utterance, {
+        ...context,
+        drivers: {
+          startTurn: async (input) => {
+            sent.push(input.input.message.text);
+          },
+        },
+      }),
+    );
+    const bench: LocalVoiceControlClient = {
+      manifest: async () => ({
+        name: "Workshop Sandbox",
+        fields: [
+          {
+            key: "playerTool",
+            role: "self",
+            kind: "tool",
+            values: [{ id: "long-plank", label: "Long plank" }],
+          },
+        ],
+      }),
+      command: async (patch) => {
+        commands.push(patch);
+        return { ok: true, spoken: "Long plank ready." };
+      },
+    };
+    const drivers: Partial<VoiceRuntimeDrivers> = {
+      ...harness.drivers,
+      localVoiceLab: createLocalVoiceLab(bench),
+      createLiveSpeechStream: () => {
+        const text = heard.shift() ?? "";
+        return {
+          feed: () => {},
+          finish: async () => ({ text, routeLabel: "Live Local STT" }),
+          cancel: () => {},
+          closed: Promise.resolve(),
+        } as never;
+      },
+    };
+    useVoiceModeStore.getState().joinThread({ threadRef: refA, title: "Workshop notes" });
+    await using _screen = await render(<VoiceModeRuntime drivers={drivers} />);
+    const spoken = () =>
+      harness.enqueueSpy.mock.calls.map(([item]) => (item as { readonly text: string }).text);
+    await vi.waitFor(() =>
+      expect(spoken()).toContain("Workshop Sandbox connected for voice control."),
+    );
+
+    for (const label of [1, 2]) {
+      await act(async () => {
+        harness.mic().onSpeechStart(false, [new Float32Array(1_600)]);
+        harness.mic().onUtterance(makeUtterance(label));
+      });
+    }
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(commands).toEqual([{ playerTool: "long-plank" }]);
+    expect(sent[0]).toMatch(/^The plank grip feels loose\./);
+    expect(spoken().filter((line) => line.includes("connected for voice control"))).toHaveLength(1);
+    expect(spoken()).toContain("Long plank ready.");
   });
 
   it("sends at once in push-to-talk or with Stitch pauses off", async () => {

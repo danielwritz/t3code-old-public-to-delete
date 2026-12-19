@@ -14,6 +14,7 @@ import type {
   ScreenSightV2State,
 } from "../../voice-mode/screenSight/screenSightBridge";
 import type { VoiceMicCaptureConfig } from "../../voice-mode/voiceMicCapture";
+import { createLocalVoiceLab } from "../../voice-mode/localVoiceControlClient";
 import { VoiceModeRuntime, type VoiceRuntimeDrivers } from "../../voice-mode/VoiceModeRuntime";
 import { useVoiceModeStore } from "../../voice-mode/voiceModeStore";
 import { GlobalVoiceDock } from "./GlobalVoiceDock";
@@ -117,6 +118,10 @@ describe("Screen Sight v2 voice hook, quiet orb sign, and Assistant Debugger", (
       readTranscriptionDestination: () => ({}),
       playChime: () => {},
       probeLocalKokoro: async () => ({ available: false, loading: false }),
+      localVoiceLab: createLocalVoiceLab({
+        manifest: async () => null,
+        command: async () => ({ ok: false, reason: "disconnected" }),
+      }),
       prewarmSpeech: () => {},
       createMicCapture: (config) => {
         micConfig = config;
