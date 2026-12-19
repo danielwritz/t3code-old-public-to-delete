@@ -32,6 +32,7 @@ export {
   linkEnvironmentSpeechModels,
   postProcessEnvironmentTranscript,
   converseEnvironmentVoice,
+  judgeEnvironmentVoiceReadout,
   setEnvironmentVoiceSession,
   removeEnvironmentSpeechModel,
   selectEnvironmentSpeechModel,

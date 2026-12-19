@@ -63,6 +63,8 @@ import { DEFAULT_INTERACTION_MODE } from "../../../types";
 import { trackVoiceSentMessages } from "../../recording/evaluation";
 import { typedMessageInfo, type TypedMessageSource } from "../../voiceCallTypedNote";
 import type { CallHelperHost } from "../voiceFastConversation";
+import { appReadoutJudge, cueReadout } from "../voiceReadoutGateClient";
+import { playSoftVoiceChime } from "../../voiceNarrationQueue";
 import { withScreenSight } from "../../screenSight/screenSightApp";
 import type { ScreenSightTurn } from "../../screenSight/screenSightTurn";
 import { matchThreadName, readVoiceEverythingRef } from "../../voiceCallIntents";
@@ -1437,6 +1439,8 @@ export const appCallHelperHost =
         const thread = appAtomRegistry.get(environmentThreadDetails.threadAtom(callRef));
         return thread ? typedSince(thread.projection.messages, sinceMs, ours) : [];
       },
+      newsJudge: (title, focus) => appReadoutJudge(environmentId, title, focus),
+      newsCue: (title, say) => cueReadout(call.callId, title, playSoftVoiceChime, say),
       screen: () => screenNow(useScreenThreadStore.getState().current),
       screenHistory: () =>
         resolveVisitedThreads(

@@ -241,6 +241,31 @@ effectIt.effect.each([false, true])(
             context,
           ),
         );
+      // An empty snippet exercises the route and fallback without any external inference.
+      const gate = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/voice/readout-gate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              origin: "scheduled_task",
+              sourceThreadTitle: "Rain Chart",
+              currentTopic: "Garden Fence",
+              textSnippet: "",
+              eyesFree: false,
+              routine: true,
+            }),
+          }),
+          context,
+        ),
+      );
+      expect(gate.status).toBe(allowed ? 200 : 403);
+      if (allowed) {
+        expect(yield* Effect.promise(() => gate.json())).toMatchObject({
+          tier: "tier0",
+          decision: "hold_silent",
+        });
+      }
       const response = yield* call(payload.text);
       const catalog = yield* Effect.promise(() =>
         handler(new Request("http://localhost/api/voice/synthesis/xai/models"), context),

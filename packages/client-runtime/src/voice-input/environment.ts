@@ -8,6 +8,8 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import {
+  READOUT_TIMEOUT_MS,
+  type VoiceReadoutRequest,
   CloudSpeechError,
   EnvironmentRequestInvalidError,
   OpenRouterSignInError,
@@ -368,6 +370,21 @@ export const postProcessEnvironmentTranscript = (
     timeoutMs: INFERENCE_OR_DOWNLOAD_TIMEOUT_MS,
     run: ({ client, headers }) =>
       client.postProcess({ headers, payload: { transcript, draft, options } }),
+  });
+
+export const judgeEnvironmentVoiceReadout = (
+  prepared: PreparedConnection,
+  payload: VoiceReadoutRequest,
+  canSend: () => boolean,
+) =>
+  request({
+    group: "voice",
+    prepared,
+    method: "POST",
+    path: (urls) => urls.readoutGate(),
+    canSend,
+    timeoutMs: READOUT_TIMEOUT_MS,
+    run: ({ client, headers }) => client.readoutGate({ headers, payload }),
   });
 
 /** One turn of a voice call's fast conversation model on `prepared`. */

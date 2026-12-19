@@ -416,6 +416,11 @@ describe("useVoiceModeStore", () => {
     expect(store().settings.silenceMs).toBe(4_000);
   });
 
+  it("loads a saved active readout check as shadow, which never changes speech", () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ readoutGateMode: "active" }));
+    expect(loadStoredVoiceModeSettings().readoutGateMode).toBe("shadow");
+  });
+
   it("moves a saved 1.15s pause up on load and keeps a custom one", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ silenceMs: 1_150 }));
     expect(loadStoredVoiceModeSettings().silenceMs).toBe(1_500);

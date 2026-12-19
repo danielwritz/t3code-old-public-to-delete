@@ -2,6 +2,12 @@
 // the board, starts and steers threads through the host's actions, and tells their results once,
 // in one voice. Anything it cannot use goes to the call's own thread, as before.
 import {
+  decideReadout,
+  readoutTier0,
+  type ReadoutJudge,
+  type ReadoutVerdict,
+} from "../voiceReadoutGate";
+import {
   boardText,
   briefText,
   cutNote,
@@ -118,6 +124,8 @@ export interface LiveTaskDetails {
 
 /** What the host does for the helper. Nothing here deletes, archives, approves or pays. */
 export interface CallHelperActions {
+  readonly newsJudge?: (title: string, focus: string) => ReadoutJudge | undefined;
+  readonly newsCue?: (title: string, say: (line: string) => void) => void;
   /** Starts a thread in the call thread's project, with that project's normal model and mode. */
   readonly start: (input: { readonly title: string; readonly text: string }) => Promise<string>;
   readonly send: (input: {
@@ -245,8 +253,9 @@ interface Request extends BoardRequest {
 }
 
 interface News extends NewsItem {
+  readonly needsUser?: boolean;
   line: string;
-  state: "waiting" | "told" | "answered";
+  state: "waiting" | "told" | "answered" | "held";
 }
 
 /** What one user turn did in a thread, for the second look. */
@@ -1450,7 +1459,7 @@ export function createCallHelper(deps: CallHelperDeps) {
     return { tags: keptTags, speech: claimsAll ? `Sent that to ${asked}.` : speech };
   };
 
-  const newsIn = (r: Request) => {
+  const newsIn = (r: Request, needsUser = false) => {
     if (closed) return;
     const kind = r.state === "done" ? "done" : r.state === "question" ? "question" : "failed";
     const line = (kind === "question" ? r.question : r.result) ?? "";
@@ -1467,7 +1476,14 @@ export function createCallHelper(deps: CallHelperDeps) {
       );
       return;
     }
-    news.push({ req: r.id, kind, line, ...(r.task ? { task: true } : {}), state: "waiting" });
+    news.push({
+      req: r.id,
+      kind,
+      line,
+      needsUser,
+      ...(r.task ? { task: true } : {}),
+      state: "waiting",
+    });
     scheduleNews(600);
   };
 
@@ -1488,7 +1504,56 @@ export function createCallHelper(deps: CallHelperDeps) {
     quietSince ??= deps.now();
     if (deps.now() - quietSince < NEWS_QUIET_MS) return scheduleNews(NEWS_RETRY_MS);
     quietSince = null;
-    void serial(() => newsTurn(items))
+    void serial(async () => {
+      // Leave questions, failures, requested follow-ups and the current job with the helper.
+      const ready = await Promise.all(
+        items.map(async (n) => {
+          const r = find(n.req);
+          if (
+            !actions.newsJudge ||
+            !r ||
+            n.state !== "waiting" ||
+            n.kind !== "done" ||
+            n.needsUser ||
+            n.about ||
+            n.task ||
+            r.next ||
+            r.main ||
+            !focus ||
+            focus.id === r.id ||
+            focus.name === r.thread ||
+            focus.name === r.short
+          )
+            return n;
+          const candidate = {
+            kind: "reply",
+            origin: "agent_message",
+            text: n.line,
+            final: true,
+          } as const;
+          const local = readoutTier0(candidate);
+          if (!local?.escalate || local.decision !== "hold_silent") return n;
+          const judge = actions.newsJudge(r.thread, focus.name);
+          if (!judge) return n;
+          const verdict = await new Promise<ReadoutVerdict>((resolve) => {
+            decideReadout(candidate, resolve, judge);
+          });
+          if (closed || n.state !== "waiting") return null;
+          if (verdict.decision === "speak" || (verdict.tier === "tier0" && judge.shadow)) return n;
+          if (
+            verdict.decision === "brief_chime" ||
+            (verdict.tier === "tier0" && actions.screen?.()?.front === false)
+          ) {
+            actions.newsCue?.(r.thread, deps.announce);
+          }
+          // The board still says "not told". Do not pay for a retry at every quiet moment.
+          n.state = "held";
+          return null;
+        }),
+      );
+      const admitted = ready.filter((n): n is News => n !== null && n.state === "waiting");
+      if (admitted.length) await newsTurn(admitted);
+    })
       .catch(report)
       .finally(() => {
         if (pending().length) scheduleNews(NEWS_QUIET_MS);
@@ -1706,7 +1771,14 @@ export function createCallHelper(deps: CallHelperDeps) {
         r.result = reply.line;
         r.taskDetails = undefined;
       }
-      newsIn(r);
+      // A shortened Spoken line must never hide a question or failure elsewhere in the result.
+      const full = readoutTier0({
+        kind: "reply",
+        origin: "agent_message",
+        text: settled.text,
+        final: true,
+      });
+      newsIn(r, full?.decision === "speak");
       pump();
     },
 

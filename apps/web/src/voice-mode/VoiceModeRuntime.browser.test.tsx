@@ -3,6 +3,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, fakeTimers, render } from "../../test/render";
+import { useScreenThreadStore } from "../screenThread/screenThreadState";
 import { moveVoiceCallBySpeech } from "./voiceCallIntents";
 import { SECOND_LOOK_HEADER } from "./assistant/callHelper/callHelperSecondLook";
 import { DIRECT_AUDIO_BRIEF_PROMPT } from "./voiceMessageFormat";
@@ -535,6 +536,55 @@ describe("VoiceModeRuntime regressions", () => {
       runId: "run-2",
     });
     expect(harness.enqueueSpy.mock.calls.map(([item]) => item.text)).toEqual(["The lamps are on."]);
+  });
+
+  it("delivers one chime per result and only the teaser when T3 is behind", async () => {
+    using harness = createTestHarness();
+    const playChime = vi.fn();
+    const judge = vi.fn(async () => "brief_chime" as const);
+    const drivers = { ...harness.drivers, playChime, readoutJudge: () => judge };
+    const store = useVoiceModeStore.getState();
+    store.updateSettings({ speakerChimes: true });
+    store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+    harness.setProjection(makeProjection({ turnItems: [] }));
+    await using screen = await render(<VoiceModeRuntime drivers={drivers} />);
+    const show = async (visible: boolean, ordinal: number) => {
+      useScreenThreadStore.getState().setCurrent({ kind: "none", since: 1, visible });
+      harness.setProjection({
+        ...makeProjection({
+          messages: [{ id: "job", role: "user", text: "Check", scheduledTaskId: "lamp" }],
+          runs: [{ id: "run", status: "completed", userMessageId: "job" }],
+          turnItems: [
+            {
+              id: String(ordinal),
+              ordinal,
+              runId: "run",
+              type: "assistant_message",
+              text: "Porch Lamp result available.",
+              streaming: false,
+            },
+          ],
+        }),
+        thread: { title: "Porch Lamp", modelSelection: null },
+      });
+      await screen.rerender(<VoiceModeRuntime drivers={drivers} />);
+    };
+    try {
+      await show(true, 2);
+      expect(harness.enqueueSpy).not.toHaveBeenCalled();
+      expect(useVoiceModeStore.getState().helperActionCues[0]?.title).toBe(
+        "Porch Lamp update ready.",
+      );
+      await show(false, 3);
+      await show(false, 3);
+      expect(judge).toHaveBeenCalledTimes(2);
+      expect(playChime).toHaveBeenCalledTimes(2);
+      expect(harness.enqueueSpy.mock.calls.map(([item]) => item.text)).toEqual([
+        "Porch Lamp update ready.",
+      ]);
+    } finally {
+      useScreenThreadStore.getState().setCurrent(null);
+    }
   });
 
   it("holds routine replies to agent messages and scheduled tasks, and speaks asks and trouble", async () => {
