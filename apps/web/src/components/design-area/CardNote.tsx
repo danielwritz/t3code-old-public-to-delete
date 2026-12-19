@@ -34,9 +34,9 @@ export function CardNote({
     <div data-design-card-note className={cn("flex min-w-0 flex-col gap-1", className)}>
       {expanded ? (
         renderFull(body, true)
-      ) : brief.lead === null && brief.warnings.length === 0 && brief.links.length === 0 ? null : (
+      ) : (
         <div data-design-card-brief className={cn("flex min-w-0 flex-col gap-1", briefClassName)}>
-          {brief.lead !== null ? <p className="text-foreground/90">{brief.lead}</p> : null}
+          <p className="text-foreground/90">{brief.lead}</p>
           {brief.warnings.map((warning) => (
             <p
               key={warning}

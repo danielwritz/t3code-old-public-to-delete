@@ -254,6 +254,22 @@ describe("four cards from one coordinator step", () => {
     expect(sharesStep(later, askedAt(10), [askedAt(40)])).toBe(false);
     expect(sharesStep([], askedAt(10), [askedAt(12)])).toBe(false);
   });
+
+  it("keeps the step's page for a card alone in it whose only link is a web page", () => {
+    const alone = turnBeforeAt(rows, askedAt(10), textOf);
+    const links = [{ label: "PR #1", url: "https://github.com/example/repo/pull/1" }];
+    const card = { body: "Merge the fence fix?", links };
+    expect(bindCardTurn(alone, { ...card, sharedStep: false })).toEqual({
+      entries: alone,
+      context: [],
+      proofMissing: false,
+    });
+    // Beside other open cards, a web page is no proof of its own.
+    expect(bindCardTurn(alone, { ...card, sharedStep: true })).toMatchObject({
+      entries: [],
+      proofMissing: true,
+    });
+  });
 });
 
 describe("evidenceView", () => {
@@ -312,8 +328,24 @@ describe("noteBrief", () => {
     });
   });
 
-  it("never cuts a sentence: a first sentence too long for two lines gives no lead", () => {
+  it("never cuts a sentence: a note whose first sentence will not fit stays whole", () => {
     const long = `${"The garden fence runs along the north side past the shed and the old apple tree ".repeat(5)}end.`;
-    expect(noteBrief(`${long}\n\nSecond.\n\nThird.`)?.lead).toBeNull();
+    expect(noteBrief(`${long}\n\nSecond.\n\nThird.`)).toBeNull();
+    const oneWay = [
+      long,
+      "This does not paint the fence yet; it only orders the stain.",
+      "Rollback: cancel the stain order from the paint shop page.",
+    ].join("\n\n");
+    expect(noteBrief(oneWay)).toBeNull();
+  });
+
+  it("keeps a rollback line in view beside the brief", () => {
+    const body = [
+      "Order the cedar stain for the garden fence. It arrives on Tuesday.",
+      "The shop holds the colour for a week.",
+      "Rollback: cancel the order from the paint shop page.",
+    ].join("\n\n");
+    const rollback = "Rollback: cancel the order from the paint shop page.";
+    expect(noteBrief(body)?.warnings).toEqual([rollback]);
   });
 });
