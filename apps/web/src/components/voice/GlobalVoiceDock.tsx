@@ -917,22 +917,25 @@ function VoiceOrbCueStack(props: {
         const verb =
           cue.kind === "started" ? gt`Started` : cue.kind === "queued" ? gt`Queued` : gt`Sent to`;
         const ref = cue.threadRef;
-        const body = (
-          <>
-            {cue.kind === "started" ? (
-              <PlusIcon aria-hidden />
-            ) : cue.kind === "queued" ? (
-              <ClockIcon aria-hidden />
-            ) : (
-              <ArrowUpRightIcon aria-hidden />
-            )}
-            <span className="shrink-0 font-semibold">{verb}</span>
-            <span aria-hidden className="shrink-0 opacity-60">
-              {" · "}
-            </span>
+        const body =
+          cue.kind === "readout" ? (
             <span className="min-w-0 truncate text-foreground">{cue.title}</span>
-          </>
-        );
+          ) : (
+            <>
+              {cue.kind === "started" ? (
+                <PlusIcon aria-hidden />
+              ) : cue.kind === "queued" ? (
+                <ClockIcon aria-hidden />
+              ) : (
+                <ArrowUpRightIcon aria-hidden />
+              )}
+              <span className="shrink-0 font-semibold">{verb}</span>
+              <span aria-hidden className="shrink-0 opacity-60">
+                {" · "}
+              </span>
+              <span className="min-w-0 truncate text-foreground">{cue.title}</span>
+            </>
+          );
         return (
           <div
             key={`helper-${cue.id}`}

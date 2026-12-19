@@ -64,6 +64,7 @@ export interface VoiceModeSettings {
   readonly replyStyle: VoiceReplyStyle;
   readonly conciseVoiceHint: boolean;
   readonly speakerChimes: boolean;
+  readonly readoutGateMode: "off" | "shadow" | "active";
   readonly whisperThinking: boolean;
   readonly perThreadVoice: Readonly<Record<string, VoiceThreadVoiceAssignment>>;
   /** Colour every Thread Voice orb wears; "auto" gives each its own. */
@@ -158,7 +159,7 @@ export const HELPER_ACTION_CUE_MS = HELPER_ACTION_CUE_HOLD_MS + HELPER_ACTION_CU
 /** Maximum simultaneous Call Helper action cues; newest replaces oldest. */
 export const HELPER_ACTION_CUE_MAX = 2;
 
-export type VoiceHelperActionKind = "started" | "sent" | "queued";
+export type VoiceHelperActionKind = "started" | "sent" | "queued" | "readout";
 
 export interface VoiceHelperActionCue {
   readonly id: number;
@@ -403,6 +404,7 @@ export const DEFAULT_VOICE_MODE_SETTINGS: VoiceModeSettings = {
   replyStyle: "brief",
   conciseVoiceHint: true,
   speakerChimes: true,
+  readoutGateMode: "off",
   whisperThinking: true,
   perThreadVoice: {},
   threadOrbPalette: "auto",
@@ -510,6 +512,10 @@ function sanitizeSettings(raw: unknown): VoiceModeSettings {
         : DEFAULT_VOICE_MODE_SETTINGS.spokenAcknowledgments,
     replyStyle,
     conciseVoiceHint: replyStyle !== "off",
+    readoutGateMode:
+      obj.readoutGateMode === "active" || obj.readoutGateMode === "shadow"
+        ? obj.readoutGateMode
+        : "off",
     speakerChimes:
       typeof obj.speakerChimes === "boolean"
         ? obj.speakerChimes
