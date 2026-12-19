@@ -94,7 +94,7 @@ it("sends bounded prose only and discards a fallback as a model prediction", asy
 it("chimes with a quiet caption in front and speaks at most eight words only when eyes free", () => {
   const threadRef = scopeThreadRef("local" as EnvironmentId, "lamp" as ThreadId);
   const key = store().joinThread({ threadRef, title: "Porch Lamp" });
-  store().updateSettings({ readoutGateMode: "active", speakerChimes: true });
+  store().updateSettings({ speakerChimes: true });
   const play = vi.fn();
   const say = vi.fn();
   const cue = (visible: boolean) => {
