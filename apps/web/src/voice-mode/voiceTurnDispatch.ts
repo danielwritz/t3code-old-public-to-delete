@@ -101,6 +101,11 @@ export interface VoiceDispatchContext {
   readonly moveCall?: (transcript: string) => boolean;
   /** A spoken "take me to / open <thread>": true when the app opened it or asked which one. */
   readonly openThread?: (transcript: string) => boolean;
+  /**
+   * Set only while a local lab is connected: true when the lab took the finished words (or
+   * said why not), so no thread gets them. Its call always transcribes.
+   */
+  readonly localLab?: (transcript: string) => Promise<boolean>;
   readonly signal?: AbortSignal;
   /** Tests swap the upload, the turn and the background transcriber here. */
   readonly drivers?: Partial<VoiceDispatchDrivers>;
@@ -350,6 +355,7 @@ export async function dispatchVoiceUtterance(
   // The conversation model reads words, so a call using it always transcribes.
   const useDirectAudio =
     !context.converse &&
+    !context.localLab &&
     capability.supported &&
     (context.inputMode === "direct-audio" || context.inputMode === "auto");
 
@@ -469,6 +475,11 @@ export async function dispatchVoiceUtterance(
     traceWindowAction(acted);
     return null;
   }
+  if (context.localLab && (await context.localLab(transcribed.text))) {
+    traceWindowAction("ran a local lab command");
+    return null;
+  }
+  if (context.signal?.aborted) return null;
   const conversation = context.converse ? await context.converse(transcribed.text) : null;
   if (conversation === "answered") {
     return {

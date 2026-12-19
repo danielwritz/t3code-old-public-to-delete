@@ -90,6 +90,8 @@ export interface VoiceModeSettings {
   readonly screenSightCallHelper: boolean;
   /** Screen Sight v2: allows local Antigravity / Gemini threads in addition to Claude (default on). */
   readonly screenSightAllowLocalGemini: boolean;
+  /** On a call, an opt-in local lab page on this PC (127.0.0.1:5249) may take spoken commands. */
+  readonly localVoiceControlEnabled: boolean;
   /** The fast helper's own voice; "" picks one that differs from the thread's. */
   readonly fastHelperVoice: string;
   /** Saves call sound, words and timings in this window's own storage on this PC (#47). */
@@ -420,6 +422,7 @@ export const DEFAULT_VOICE_MODE_SETTINGS: VoiceModeSettings = {
   screenSight: true,
   screenSightCallHelper: false,
   screenSightAllowLocalGemini: true,
+  localVoiceControlEnabled: true,
   fastHelperVoice: "",
   recordCalls: false,
 };
@@ -532,6 +535,7 @@ function sanitizeSettings(raw: unknown): VoiceModeSettings {
     screenSight: obj.screenSight !== false,
     screenSightCallHelper: obj.screenSightCallHelper === true,
     screenSightAllowLocalGemini: obj.screenSightAllowLocalGemini !== false,
+    localVoiceControlEnabled: obj.localVoiceControlEnabled !== false,
     fastHelperVoice: typeof obj.fastHelperVoice === "string" ? obj.fastHelperVoice : "",
     recordCalls: obj.recordCalls === true,
     perThreadVoice,
