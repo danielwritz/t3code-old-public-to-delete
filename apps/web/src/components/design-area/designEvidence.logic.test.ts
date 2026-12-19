@@ -348,4 +348,70 @@ describe("noteBrief", () => {
     const rollback = "Rollback: cancel the order from the paint shop page.";
     expect(noteBrief(body)?.warnings).toEqual([rollback]);
   });
+
+  it("keeps a rollback that ends a paragraph without a full stop", () => {
+    const body = [
+      "Paint the garden fence green today. The crew starts at the gate.",
+      "The shop holds the colour for a week.",
+      "Both sides get two coats. Rollback: repaint the panel from the spare can",
+    ].join("\n\n");
+    expect(noteBrief(body)).toMatchObject({
+      lead: "Paint the garden fence green today. The crew starts at the gate.",
+      warnings: ["Rollback: repaint the panel from the spare can"],
+    });
+  });
+
+  it("keeps a rollback list item whole, with its wrapped line", () => {
+    const body = [
+      "Swap the porch lamp website to the new page. Visitors see it at once.",
+      "The old page stays saved.",
+      "- **Instant rollback:** Stop the new lamp page.\n  Then run lamp-off.cmd.",
+    ].join("\n\n");
+    const brief = noteBrief(body);
+    expect(brief?.warnings).toEqual([
+      "Instant rollback: Stop the new lamp page. Then run lamp-off.cmd.",
+    ]);
+    expect(brief?.lead).toBe(
+      "Swap the porch lamp website to the new page. Visitors see it at once.",
+    );
+  });
+
+  it("keeps the whole sentence that holds a rollback in brackets, once", () => {
+    const sentence = "Swap the lamp server now (rollback anytime via lamp-off.cmd).";
+    const body = [
+      `${sentence} The bell rings when it is done.`,
+      "The old server stays saved.",
+      "Check the porch page after.",
+    ].join("\n\n");
+    expect(noteBrief(body)).toMatchObject({
+      lead: "The bell rings when it is done. The old server stays saved.",
+      warnings: [sentence],
+    });
+  });
+
+  it("puts rollbacks first inside the warning cap and never twice", () => {
+    const body = [
+      "Paint the garden fence green today. The crew starts at the gate.",
+      "Warning: the paint needs a dry day.",
+      "Do not lean the ladder on the shed.",
+      "**Important:** rollback with the spare can.",
+    ].join("\n\n");
+    expect(noteBrief(body)?.warnings).toEqual([
+      "Important: rollback with the spare can.",
+      "Warning: the paint needs a dry day.",
+      "Do not lean the ladder on the shed.",
+    ]);
+  });
+
+  it("shows the whole note when a rollback cannot be kept whole in the brief", () => {
+    const lead = "Paint the garden fence green today. The crew starts at the gate.";
+    const notes = [
+      [lead, "The shop holds the colour.", "Rollback:\n\n```\nrepaint.cmd\n```"],
+      [lead, "The shop holds the colour.", "Undo steps:\n\n> Roll back with repaint.cmd."],
+      [lead, "## Rollback", "Repaint the panel from the spare can."],
+      [lead, "Rollback: see [the plan](https://example.com/fence).", "Done."],
+      [lead, ...["first", "second", "third", "fourth"].map((at) => `Rollback ${at}: repaint.`)],
+    ];
+    for (const note of notes) expect(noteBrief(note.join("\n\n"))).toBeNull();
+  });
 });
