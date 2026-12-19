@@ -11,7 +11,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { T, Var, msg, part, plural, useGT, useMessages } from "gt-react";
 import * as Schema from "effect/Schema";
 import { ArrowLeftIcon, ShieldAlertIcon } from "lucide-react";
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { cn, newMessageId } from "~/lib/utils";
 import { readThreadShell } from "~/state/entities";
@@ -24,6 +24,7 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import { useVoiceModeStore } from "~/voice-mode/voiceModeStore";
 import ChatMarkdown from "../ChatMarkdown";
 import { CardLinks } from "../design-area/CardLinks";
+import { CardNote } from "../design-area/CardNote";
 import { WorkflowCardDesignArea } from "../design-area/WorkflowCardDesignArea";
 import { PickALookChoices } from "../pick-a-look/PickALook";
 import { Badge } from "../ui/badge";
@@ -590,11 +591,25 @@ export function WorkflowDecisionCardSurface({
 
           {card.body ? (
             <div className="px-3 pt-1.5 text-foreground/85">
-              <ChatMarkdown
-                text={card.body}
-                cwd={undefined}
-                threadRef={card.ownerThread ?? undefined}
-                className="text-xs"
+              <CardNote
+                body={card.body}
+                briefClassName="text-xs"
+                renderFull={(text) => (
+                  <ChatMarkdown
+                    text={text}
+                    cwd={undefined}
+                    threadRef={card.ownerThread ?? undefined}
+                    className="text-xs"
+                  />
+                )}
+                renderLinks={(markdown) => (
+                  <ChatMarkdown
+                    text={markdown}
+                    cwd={undefined}
+                    threadRef={card.ownerThread ?? undefined}
+                    className="text-xs"
+                  />
+                )}
               />
             </div>
           ) : null}
@@ -755,7 +770,9 @@ export function WorkflowDecisionCardSurface({
       ) : null}
 
       {design?.open && card.ownerThread ? (
-        <WorkflowCardDesignArea
+        <OwnedCardDesignArea
+          key={workflowDecisionKey(card)}
+          card={card}
           thread={card.ownerThread}
           from={design.open}
           onClose={closeDesign}
@@ -790,6 +807,33 @@ export function WorkflowDecisionCardSurface({
       ) : null}
     </section>
   );
+}
+
+/** One durable wait: a retry or a re-ask is a new wait, so it gets a fresh viewer. */
+const workflowDecisionKey = (card: WorkflowDecisionCard) => `${card.key}\u0000${card.askedAt}`;
+
+/** When the owner's other open cards were asked, so a step they share binds to none of them. */
+function useOwnerSiblingAskedAt(card: WorkflowDecisionCard): ReadonlyArray<string> {
+  const live = useEnvironmentQuery(
+    serverEnvironment.workflowsLive({ environmentId: card.environmentId, input: {} }),
+  );
+  const owner = card.ownerThread;
+  if (owner === null) return [];
+  return workflowDecisionCards(card.environmentId, live.data).all.flatMap((other) =>
+    other.key !== card.key &&
+    other.ownerThread?.environmentId === owner.environmentId &&
+    other.ownerThread.threadId === owner.threadId
+      ? [other.askedAt]
+      : [],
+  );
+}
+
+function OwnedCardDesignArea({
+  card,
+  ...props
+}: { readonly card: WorkflowDecisionCard } & ComponentProps<typeof WorkflowCardDesignArea>) {
+  const siblingAskedAt = useOwnerSiblingAskedAt(card);
+  return <WorkflowCardDesignArea {...props} siblingAskedAt={siblingAskedAt} />;
 }
 
 /** Connected inline Design Area for `/tasks` when a waiting task owns a durable decision card. */
@@ -887,7 +931,9 @@ export function WorkflowCardInlineDesignAreaView({
   };
 
   return (
-    <WorkflowCardDesignArea
+    <OwnedCardDesignArea
+      key={workflowDecisionKey(card)}
+      card={card}
       inline
       thread={card.ownerThread}
       onClose={onClose}

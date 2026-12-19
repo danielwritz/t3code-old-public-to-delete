@@ -47,6 +47,8 @@ function Opener({
   onOpenFileLink,
   screenSightReader,
   onJumpToOriginThread,
+  context,
+  proofMissing,
 }: ReturnType<typeof setup> & {
   asked?: Asked;
   entries?: TurnEntry[];
@@ -57,6 +59,8 @@ function Opener({
   onOpenFileLink?: (path: string) => Promise<boolean>;
   screenSightReader?: ScreenSightRefReader;
   onJumpToOriginThread?: () => void;
+  context?: ReadonlyArray<string>;
+  proofMissing?: boolean;
 }) {
   const [from, setFrom] = useState<HTMLElement | null>(null);
   const [typed, setTyped] = useState("");
@@ -93,6 +97,8 @@ function Opener({
           onOpenFileLink={onOpenFileLink}
           screenSightReader={screenSightReader}
           onJumpToOriginThread={onJumpToOriginThread}
+          context={context}
+          proofMissing={proofMissing}
         />
       ) : null}
     </>
@@ -138,7 +144,12 @@ it("keeps a half-written answer across layouts and remembers the layout", async 
     [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
   };
   await page.viewport(1280, 800);
-  await using screen = await render(<Opener {...props} />);
+  // Words of their own give the layouts something to compare.
+  const asked = {
+    ...question,
+    options: question.options.map((option) => ({ ...option, preview: `${option.label} light.` })),
+  };
+  await using screen = await render(<Opener {...props} asked={asked} />);
   const opener = screen.getByRole("button", { name: "Garden lamps" });
   await opener.click();
   await userEvent.type(page.getByRole("textbox", { name: "Change something" }), "Warmer light");
@@ -293,7 +304,7 @@ it("opens a question with only a page on that page, even with Board used last", 
     [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
   };
   await page.viewport(1280, 800);
-  const next = { ...question, id: "bench", question: "Which bench goes by the pond?" };
+  const next = { ...asked, id: "bench", question: "Which bench goes by the pond?" };
   await using screen = await render(<Opener {...props} asked={asked} entries={[gardenPage]} />);
   await screen.getByRole("button", { name: "Garden lamps" }).click();
 
@@ -706,7 +717,7 @@ it("shows a compact Screen Sight origin chip in Design Area with inline preview,
   expect(area.element().querySelector("[data-design-screen-sight-origin]")).toBeNull();
 });
 
-it("keeps 4-line CardBody summaries unclipped and shows an accessible Show full note toggle only when overflowing", async () => {
+it("keeps a short note whole, and opens a dense note on a brief with an accessible Show full note toggle", async () => {
   const props = setup();
   const viewport = { width: window.innerWidth, height: window.innerHeight };
   await using _viewport = {
@@ -716,9 +727,11 @@ it("keeps 4-line CardBody summaries unclipped and shows an accessible Show full 
 
   // 4-line summary with bottom links fits cleanly inside compact max-h-52 without clipping or a toggle.
   const fourLineBody = [
-    "Porch Lamp Growth Plan compares three brass finishes for the front path.",
-    "Brass ships Tuesday at $140; green takes two extra weeks.",
-    "No electrical rework needed on the existing porch post.",
+    [
+      "Porch Lamp Growth Plan compares three brass finishes for the front path.",
+      "Brass ships Tuesday at $140; green takes two extra weeks.",
+      "No electrical rework needed on the existing porch post.",
+    ].join("\n"),
     "Full plan: [plan.md](https://example.com/plan) · Visual report: [review.html](https://example.com/review)",
   ].join("\n\n");
 
@@ -742,6 +755,13 @@ it("keeps 4-line CardBody summaries unclipped and shows an accessible Show full 
   ].join("\n\n");
   await screen.rerender(<Opener {...props} entries={[gardenPage]} body={longBody} />);
 
+  // A dense note opens on its first two whole sentences, with its link still in view.
+  const brief = area.element().querySelector<HTMLElement>("[data-design-card-brief]")!;
+  expect(brief.textContent).toContain(
+    "Note 1: Checking porch lamp wiring, finish, and warm glare spread. Note 2:",
+  );
+  await expect.element(area.getByRole("link", { name: "review.html" })).toBeVisible();
+  await expect.element(area.getByText("Note 8:", { exact: false })).not.toBeInTheDocument();
   const toggle = area.getByRole("button", { name: "Show full note" });
   await expect.element(toggle).toBeVisible();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
@@ -749,6 +769,7 @@ it("keeps 4-line CardBody summaries unclipped and shows an accessible Show full 
   await expect
     .element(area.getByRole("button", { name: "Show less" }))
     .toHaveAttribute("aria-expanded", "true");
+  await expect.element(area.getByText("Note 8:", { exact: false })).toBeVisible();
   await expect.element(area.getByRole("link", { name: "review.html" })).toBeVisible();
 
   // Clicking Show less collapses back and keeps focus inside Design Area so number shortcuts work.
@@ -972,4 +993,61 @@ it("compares loose Before and After visuals side by side with compact OptionBar 
   expect(area.element().querySelectorAll("[data-design-option-card]")).toHaveLength(2);
   expect(area.element().querySelector("[data-design-option-bar]")).toBeNull();
   await expect.element(area.getByText("Approved for Tuesday release.")).toBeVisible();
+});
+
+it("plays the card's own film and sound in place, and keys inside them never answer", async () => {
+  const props = setup();
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(1280, 800);
+  const links: DesignCardLink[] = [
+    { label: "Garden film", url: "https://example.com/clips/garden.mp4" },
+    { label: "Bell sound", url: "https://example.com/sound/bell.wav" },
+  ];
+  await using screen = await render(<Opener {...props} links={links} />);
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+
+  const media = area.element().querySelector<HTMLElement>("[data-design-media]")!;
+  const video = media.querySelector("video")!;
+  expect(video.getAttribute("src")).toBe("https://example.com/clips/garden.mp4");
+  expect(video.controls).toBe(true);
+  expect(video.preload).toBe("metadata");
+  expect(video.autoplay).toBe(false);
+  const audio = media.querySelector("audio")!;
+  expect(audio.getAttribute("src")).toBe("https://example.com/sound/bell.wav");
+  // The players carry these links, so the link row does not repeat them.
+  expect(area.element().querySelector("[data-design-card-links]")).toBeNull();
+
+  video.focus();
+  expect(document.activeElement).toBe(video);
+  await userEvent.keyboard("2");
+  await userEvent.keyboard("{ArrowRight}");
+  expect(props.onPick).not.toHaveBeenCalled();
+  (page.getByRole("button", { name: "Choose Blue" }).element() as HTMLElement).focus();
+  await userEvent.keyboard("2");
+  expect(props.onPick.mock.calls).toEqual([["Green"]]);
+});
+
+it("says when a card names no proof, offers its linked thread, and keeps earlier text folded away", async () => {
+  const props = setup();
+  const body =
+    "Ship the porch lamp website change? Ask [the site thread](t3-thread://v2/garden/porch-site).";
+  await using screen = await render(
+    <Opener {...props} body={body} context={["Checked the spring launch plan."]} proofMissing />,
+  );
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+
+  await expect.element(area.getByText("Proof not linked", { exact: false })).toBeVisible();
+  await expect.element(area.getByRole("button", { name: "Open linked thread" })).toBeVisible();
+  await expect.element(area.getByText("Checked the spring launch plan.")).not.toBeInTheDocument();
+  await area.getByRole("button", { name: "Original context" }).click();
+  await expect.element(area.getByText("Checked the spring launch plan.")).toBeVisible();
+
+  await screen.rerender(<Opener {...props} body="Ship it?" />);
+  expect(area.element().querySelector("[data-design-proof]")).toBeNull();
+  expect(props.onPick).not.toHaveBeenCalled();
 });
