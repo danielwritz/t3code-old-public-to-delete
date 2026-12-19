@@ -237,19 +237,26 @@ describe("designViews", () => {
     expect(views({ page: true, picked: "side" }).shown).toBe("page");
     expect(views({ page: true, optionText: true, picked: "side" }).shown).toBe("side");
     expect(views({ page: true, optionText: true, picked: "board" }).shown).toBe("page");
-    expect(views({ picked: "big" }).shown).toBe("big");
+    expect(views({ pictures: true, picked: "big" }).shown).toBe("big");
   });
 
-  it("shows a question without a page in the layout used last, as before", () => {
-    expect(views({})).toEqual({ offered: ["side", "big", "board"], shown: "board" });
-    expect(views({ narrow: true })).toEqual({ offered: ["side"], shown: "side" });
+  it("shows a question with something to compare in the layout used last, as before", () => {
+    expect(views({ pictures: true })).toEqual({
+      offered: ["side", "big", "board"],
+      shown: "board",
+    });
+    expect(views({ media: true })).toEqual({ offered: ["side", "big", "board"], shown: "board" });
+    expect(views({ pictures: true, narrow: true })).toEqual({ offered: ["side"], shown: "side" });
+  });
+
+  it("offers no layout switch with nothing to compare, without forgetting the saved one", () => {
+    expect(views({})).toEqual({ offered: ["side"], shown: "side" });
+    expect(views({ saved: "big" })).toEqual({ offered: ["side"], shown: "side" });
+    expect(views({ picked: "board" }).shown).toBe("side");
   });
 
   it("opens a browser-only question on the browser, and keeps page, pictures or mail first", () => {
-    expect(views({ browser: true })).toEqual({
-      offered: ["side", "big", "board"],
-      shown: "browser",
-    });
+    expect(views({ browser: true })).toEqual({ offered: ["side"], shown: "browser" });
     expect(views({ browser: true, narrow: true })).toEqual({
       offered: ["side"],
       shown: "browser",
@@ -259,7 +266,7 @@ describe("designViews", () => {
     expect(views({ browser: true, pictures: true }).shown).toBe("board");
     expect(views({ browser: true, received: true }).shown).toBe("board");
     expect(views({ browser: true, pictures: true, picked: "browser" }).shown).toBe("browser");
-    expect(views({ browser: false, picked: "browser" }).shown).toBe("board");
+    expect(views({ browser: false, picked: "browser" }).shown).toBe("side");
     expect(views({ browser: true, picked: "side" }).shown).toBe("side");
   });
 });

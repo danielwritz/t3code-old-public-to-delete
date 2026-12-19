@@ -14,6 +14,7 @@ import {
   findScreenSightRefInTexts,
   type ParsedScreenSightRef,
 } from "../chat/screenSightRef.logic";
+import { capFileEntries, toolFileEntries } from "./designEvidence.logic";
 
 type PictureSource = Exclude<MarkdownImageSource, { readonly _tag: "Blocked" }>;
 
@@ -62,7 +63,16 @@ interface DesignQuestion {
 /** What the thread showed in the question's turn, before the question. */
 export type TurnEntry =
   | { readonly kind: "text"; readonly text: string }
-  | { readonly kind: "page"; readonly page: HtmlRenderReference }
+  /** `source` is the file the page was rendered from, when the tool named one. */
+  | { readonly kind: "page"; readonly page: HtmlRenderReference; readonly source?: string }
+  /** A file a completed tool of the step read, wrote or reported, by its typed fields only. */
+  | {
+      readonly kind: "file";
+      readonly itemId: string;
+      readonly source: string;
+      readonly revision: string | null;
+      readonly role: "viewed" | "read" | "write" | "output" | "image";
+    }
   /** The turn worked in this browser tab; null names the thread's active tab. */
   | { readonly kind: "browser"; readonly tabId: string | null }
   /** The turn originated from a Screen Sight v2 capture in the owning thread. */
@@ -84,12 +94,30 @@ interface TurnRow {
     readonly toolName?: string | null | undefined;
     readonly input?: unknown;
     readonly output?: unknown;
+    readonly outputOmitted?: boolean | undefined;
+    readonly viewedImagePath?: string | undefined;
+    readonly fileName?: string | undefined;
+    readonly operation?: string | undefined;
+    readonly changes?:
+      | ReadonlyArray<{ readonly operation: string; readonly path: string }>
+      | undefined;
+    readonly exitCode?: number | undefined;
+    readonly outputIndicatesFailure?: boolean | undefined;
   };
 }
 
 /** Tools that change what the browser shows, so pictures shown before them are out of date. */
 const PAGE_CHANGES = new Set(["preview_open", "preview_navigate", "preview_act", "preview_dialog"]);
 const BROWSER_TOOLS = new Set([...PAGE_CHANGES, "preview_snapshot", "preview_evaluate"]);
+
+const pathOf = (input: unknown) =>
+  typeof input === "object" &&
+  input !== null &&
+  "path" in input &&
+  typeof input.path === "string" &&
+  input.path.trim() !== ""
+    ? input.path.trim()
+    : undefined;
 
 const tabIdOf = (input: unknown) =>
   typeof input === "object" &&
@@ -144,10 +172,16 @@ export function turnBefore(
       if (text?.trim()) entries.push({ kind: "text", text });
       continue;
     }
+    if (item.type === "file_change" || item.type === "command_execution") {
+      entries.push(...toolFileEntries(item));
+      continue;
+    }
     if (item.type !== "dynamic_tool") continue;
     const toolId = resolveT3McpToolId(item.toolName) ?? "";
     if (PAGE_CHANGES.has(toolId)) {
-      entries = entries.filter((entry) => entry.kind === "screen-sight" || entry.kind === "page");
+      entries = entries.filter(
+        (entry) => entry.kind === "screen-sight" || entry.kind === "page" || entry.kind === "file",
+      );
     }
     if (BROWSER_TOOLS.has(toolId)) {
       entries = entries.filter((entry) => entry.kind !== "browser");
@@ -160,10 +194,11 @@ export function turnBefore(
     if (sent !== undefined) entries.push({ kind: "text", text: sent });
     else if (page !== undefined) {
       entries = entries.filter((entry) => entry.kind !== "page");
-      entries.push({ kind: "page", page });
-    }
+      const source = pathOf(item.input);
+      entries.push(source === undefined ? { kind: "page", page } : { kind: "page", page, source });
+    } else entries.push(...toolFileEntries(item));
   }
-  return entries;
+  return capFileEntries(entries);
 }
 
 export function sameTurnEntries(left: ReadonlyArray<TurnEntry>, right: ReadonlyArray<TurnEntry>) {
@@ -173,7 +208,20 @@ export function sameTurnEntries(left: ReadonlyArray<TurnEntry>, right: ReadonlyA
       const other = right[index];
       if (entry.kind === "text") return other?.kind === "text" && other.text === entry.text;
       if (entry.kind === "page") {
-        return other?.kind === "page" && other.page.attachmentId === entry.page.attachmentId;
+        return (
+          other?.kind === "page" &&
+          other.page.attachmentId === entry.page.attachmentId &&
+          other.source === entry.source
+        );
+      }
+      if (entry.kind === "file") {
+        return (
+          other?.kind === "file" &&
+          other.itemId === entry.itemId &&
+          other.source === entry.source &&
+          other.revision === entry.revision &&
+          other.role === entry.role
+        );
       }
       if (entry.kind === "screen-sight") {
         return (
@@ -534,6 +582,8 @@ export function designViews(input: {
   readonly pictures: boolean;
   readonly received?: boolean;
   readonly optionText?: boolean;
+  /** Playable clips or sounds shown beside the choices. */
+  readonly media?: boolean;
   readonly narrow: boolean;
   readonly saved: DesignLayout;
   readonly picked: DesignView | null;
@@ -541,15 +591,19 @@ export function designViews(input: {
   const browser = input.browser ?? false;
   const received = input.received ?? false;
   const optionText = input.optionText ?? false;
-  const hasNonPageCompare = input.pictures || received || optionText;
+  const media = input.media ?? false;
+  const hasNonPageCompare = input.pictures || received || optionText || media;
+  // With nothing to compare, the layouts all look alike, so none is offered and none is saved.
   const layouts: DesignLayout[] =
     input.page && !hasNonPageCompare
       ? []
-      : input.narrow
+      : !hasNonPageCompare
         ? ["side"]
-        : input.page && !input.pictures
-          ? ["side", "big"]
-          : ["side", "big", "board"];
+        : input.narrow
+          ? ["side"]
+          : input.page && !input.pictures
+            ? ["side", "big"]
+            : ["side", "big", "board"];
   const offered: DesignView[] = input.page ? ["page", ...layouts] : layouts;
   const canShow = (view: DesignView) => (view === "browser" ? browser : offered.includes(view));
   const shown: DesignView =
@@ -665,16 +719,36 @@ const CARD_MARK = "\u0000card";
  * `html_render` call finishing seconds after a non-blocking decision card) until a later
  * `user_input_request` or subsequent run begins.
  */
-export function turnBeforeAt(
-  rows: ReadonlyArray<TurnRow & { readonly item: { readonly startedAt: DateTime.Utc | null } }>,
-  askedAt: number,
-  textOf: (itemId: string) => string | null,
-): TurnEntry[] {
+type TimedRow = TurnRow & { readonly item: { readonly startedAt: DateTime.Utc | null } };
+
+function stepAt(rows: ReadonlyArray<TimedRow>, askedAt: number) {
   const later = rows.findIndex(
     ({ item }) => item.startedAt !== null && DateTime.toEpochMillis(item.startedAt) > askedAt,
   );
   const before = later === -1 ? rows : rows.slice(0, later);
   const runId = before.findLast(({ item }) => item.runId !== null)?.item.runId ?? null;
+  return { later, before, runId };
+}
+
+/**
+ * Whether another open card asked from the same owner landed in the same run step: then the step's
+ * page or files belong to no card in particular.
+ */
+export function sharesStep(
+  rows: ReadonlyArray<TimedRow>,
+  askedAt: number,
+  others: ReadonlyArray<number>,
+): boolean {
+  const { runId } = stepAt(rows, askedAt);
+  return runId !== null && others.some((other) => stepAt(rows, other).runId === runId);
+}
+
+export function turnBeforeAt(
+  rows: ReadonlyArray<TimedRow>,
+  askedAt: number,
+  textOf: (itemId: string) => string | null,
+): TurnEntry[] {
+  const { later, before, runId } = stepAt(rows, askedAt);
   if (runId === null) return [];
   const sameRunAfter: Array<TurnRow> = [];
   if (later !== -1) {

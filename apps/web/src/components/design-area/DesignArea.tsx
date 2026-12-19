@@ -41,6 +41,8 @@ import { environmentThreadDetails } from "~/state/threads";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import ChatMarkdown from "../ChatMarkdown";
 import { CardLinks } from "./CardLinks";
+import { CardNote } from "./CardNote";
+import { DesignEvidenceBlock } from "./DesignMedia";
 import { LiveBrowserTab } from "./DesignAreaBrowser";
 import { HtmlRenderFrame } from "../chat/HtmlRenderFrame";
 import { ScreenSightRefPreviewPanel } from "../chat/ScreenSightRefChip";
@@ -66,6 +68,12 @@ import {
   type DesignView,
   type TurnEntry,
 } from "./designArea.logic";
+import {
+  cardThreadLinks,
+  designEvidence,
+  evidenceKind,
+  type DesignEvidence,
+} from "./designEvidence.logic";
 
 const LAYOUTS = ["side", "big", "board"] as const;
 type Layout = (typeof LAYOUTS)[number];
@@ -354,6 +362,10 @@ interface Design {
   readonly onSend: () => void;
   /** Shows the page the turn showed, when it has one. */
   readonly onOpenPage: (() => void) | null;
+  /** Clips, sounds, pictures and files this decision is judged by. */
+  readonly evidence: ReadonlyArray<DesignEvidence>;
+  /** Earlier text of the owner's step the card did not claim. */
+  readonly context: ReadonlyArray<string>;
 }
 
 export function QuestionDesignArea(props: AreaProps & QuestionDesignProps) {
@@ -374,7 +386,16 @@ interface QuestionDesignInput extends AreaProps, QuestionDesignProps {
   /** What the question's turn showed before it. */
   readonly entries: ReadonlyArray<TurnEntry>;
   readonly loading: boolean;
+  /** Earlier text of the owner's step the card did not claim, kept under Original context. */
+  readonly context?: ReadonlyArray<string> | undefined;
+  /** The card shares its step or names proof, yet none of it is bound to this card. */
+  readonly proofMissing?: boolean | undefined;
 }
+
+const NO_CONTEXT: ReadonlyArray<string> = [];
+
+// Seeking or changing the volume in a player must never answer the card.
+const MEDIA_KEYS = "video, audio, [data-design-media]";
 
 /** A question in the design area. */
 export function QuestionDesign({
@@ -391,6 +412,8 @@ export function QuestionDesign({
   onOpenFileLink,
   screenSightReader,
   onJumpToOriginThread,
+  context = NO_CONTEXT,
+  proofMissing = false,
   ...props
 }: QuestionDesignInput) {
   const gt = useGT();
@@ -439,6 +462,13 @@ export function QuestionDesign({
     })),
   ];
   const cardBody = body?.trim() ? body : null;
+  const evidence = designEvidence(entries, { body: cardBody, links: links ?? [] });
+  const threadLinks = cardThreadLinks(cardBody, thread.environmentId);
+  // Linked clips, sounds and pictures play in place, so their links are not listed twice.
+  const listedLinks = (links ?? []).filter((link) => {
+    const linkKind = evidenceKind(link.url);
+    return linkKind !== "image" && linkKind !== "video" && linkKind !== "audio";
+  });
   const design: Design = {
     model,
     body: cardBody,
@@ -461,6 +491,8 @@ export function QuestionDesign({
     onType: props.onType,
     onSend: props.onNext,
     onOpenPage: page ? () => setPicked({ id: question.id, view: "page" }) : null,
+    evidence,
+    context,
   };
   const bigItems = oneBigItems(design);
   const bigAt = big.question === question.id ? Math.min(big.at, bigItems.length - 1) : 0;
@@ -473,6 +505,7 @@ export function QuestionDesign({
     pictures: looks.length > 0,
     received: model.received !== null,
     optionText: hasOptionText,
+    media: evidence.length > 0,
     narrow,
     saved: layout,
     picked: picked?.id === question.id ? picked.view : null,
@@ -488,6 +521,7 @@ export function QuestionDesign({
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (isEditableFocused(event.target)) return;
+    if ((event.target as Element).closest?.(MEDIA_KEYS)) return;
     // Only One big has a current item; a message that came in opens its pictures instead.
     const next =
       shown === "big" && model.received === null ? arrowStep(event, bigAt, bigItems.length) : null;
@@ -507,7 +541,7 @@ export function QuestionDesign({
     if (!event.repeat) design.onChoose(option.value, 1);
   };
 
-  const hasLinks = (links?.length ?? 0) > 0;
+  const hasLinks = listedLinks.length > 0;
   const screenSightOrigin = designScreenSightOrigin(entries, body);
   const originPreviewOpen = screenSightOrigin !== null && originOpenFor === screenSightOrigin.refId;
   const jumpToOriginThread = () => {
@@ -521,7 +555,7 @@ export function QuestionDesign({
     });
   };
   const subheader =
-    screenSightOrigin !== null || hasLinks || oneWay ? (
+    screenSightOrigin !== null || hasLinks || oneWay || proofMissing || threadLinks.length > 0 ? (
       <>
         {screenSightOrigin !== null ? (
           <div
@@ -584,12 +618,40 @@ export function QuestionDesign({
         ) : null}
         {hasLinks ? (
           <CardLinks
-            links={links!}
+            links={listedLinks}
             environmentId={thread.environmentId}
             thread={thread}
             className="mt-1.5"
             onOpenFileLink={onOpenFileLink}
           />
+        ) : null}
+        {proofMissing || threadLinks.length > 0 ? (
+          <div
+            data-design-proof
+            className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
+          >
+            {proofMissing ? (
+              <p role="note" data-design-proof-missing="">
+                <T>Proof not linked. This card names no page or file from its thread.</T>
+              </p>
+            ) : null}
+            {threadLinks.map((ref) => (
+              <Button
+                key={`${ref.environmentId}/${ref.threadId}`}
+                size="xs"
+                variant="outline"
+                data-design-linked-thread=""
+                onClick={() =>
+                  void navigate({
+                    to: "/$environmentId/$threadId",
+                    params: buildThreadRouteParams(ref),
+                  })
+                }
+              >
+                <T>Open linked thread</T>
+              </Button>
+            ))}
+          </div>
         ) : null}
         {oneWay ? (
           <div
@@ -1080,7 +1142,7 @@ function MessageBefore({ design }: { design: Design }) {
       </p>
     ) : null;
   }
-  const alone = received === null && design.looks.length === 0;
+  const alone = received === null && design.looks.length === 0 && design.evidence.length === 0;
   return (
     <div className="flex flex-col gap-1">
       {alone ? (
@@ -1137,10 +1199,39 @@ function columnsFor(design: Design) {
 
 /** The decision card's own stakes summary, always shown above thread pictures or quotes. */
 function CardBody({ design, compact = false }: { design: Design; compact?: boolean }) {
+  const body = design.body;
+  if (body === null) return null;
+  return (
+    <div data-design-card-body className="flex shrink-0 flex-col gap-1">
+      <CardNote
+        body={body}
+        briefClassName="rounded-xl border border-border bg-card px-3 py-2 text-sm"
+        toggleClassName="px-1"
+        renderFull={(text, opened) => (
+          <CardBodyFull design={design} body={text} compact={compact} opened={opened} />
+        )}
+        renderLinks={(markdown) => <Markdown text={markdown} thread={design.thread} />}
+      />
+    </div>
+  );
+}
+
+/** A short note, or a dense one opened in full: capped, with its own Show full note when long. */
+function CardBodyFull({
+  design,
+  body,
+  compact,
+  opened,
+}: {
+  design: Design;
+  body: string;
+  compact: boolean;
+  /** Opened from its brief, which owns the toggle. */
+  opened: boolean;
+}) {
   const [expandedBody, setExpandedBody] = useState<string | null>(null);
   const [overflows, setOverflows] = useState(false);
-  const body = design.body;
-  const expanded = body !== null && expandedBody === body;
+  const expanded = opened || expandedBody === body;
 
   const measure = (node: HTMLDivElement | null) => {
     if (!node) return;
@@ -1155,10 +1246,9 @@ function CardBody({ design, compact = false }: { design: Design; compact?: boole
     return observeResize(targets, check);
   };
 
-  if (body === null) return null;
-  const showToggle = expanded || overflows;
+  const showToggle = !opened && (expanded || overflows);
   return (
-    <div data-design-card-body className="flex shrink-0 flex-col gap-1">
+    <>
       <div
         ref={measure}
         data-design-card-body-content
@@ -1184,7 +1274,34 @@ function CardBody({ design, compact = false }: { design: Design; compact?: boole
           </InlineButton>
         </div>
       ) : null}
+    </>
+  );
+}
+
+/** Text of the owner's step that belongs to no card in particular, one click away. */
+function OriginalContext({ design }: { design: Design }) {
+  const [open, setOpen] = useState(false);
+  const text = design.context.at(-1);
+  if (text === undefined) return null;
+  return (
+    <div data-design-original-context className="flex shrink-0 flex-col gap-1">
+      <div className="text-xs">
+        <InlineButton tone="muted" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <T>Hide original context</T> : <T>Original context</T>}
+        </InlineButton>
+      </div>
+      {open ? (
+        <div className="max-h-72 overflow-auto rounded-xl border border-border bg-card px-3 py-2 text-sm">
+          <Markdown text={text} thread={design.thread} />
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function Evidence({ design }: { design: Design }) {
+  return (
+    <DesignEvidenceBlock evidence={design.evidence} thread={design.thread} narrow={design.narrow} />
   );
 }
 
@@ -1195,7 +1312,9 @@ function SideBySide({ design }: { design: Design }) {
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-4 pb-4">
       <CardBody design={design} />
       <CameIn design={design} />
+      <Evidence design={design} />
       <MessageBefore design={design} />
+      <OriginalContext design={design} />
       {design.onOpenPage && design.model.message === null && !design.loading ? (
         <NothingBefore design={design} />
       ) : null}
@@ -1273,17 +1392,20 @@ function OneBig({
   const received = design.model.received !== null;
   // Without pictures, an option's own text stands beside what came before, such as a mail.
   const beside = !received && design.looks.length === 0 && design.model.message !== null;
+  const evidenceBig = !received && !item && design.evidence.length > 0;
   const hasBigFrame =
-    received ||
-    Boolean(item?.look) ||
-    Boolean(item?.text) ||
-    design.model.message !== null ||
-    design.loading ||
-    design.onOpenPage !== null ||
-    design.body === null;
+    !evidenceBig &&
+    (received ||
+      Boolean(item?.look) ||
+      Boolean(item?.text) ||
+      design.model.message !== null ||
+      design.loading ||
+      design.onOpenPage !== null ||
+      design.body === null);
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3">
       <CardBody design={design} compact />
+      {evidenceBig ? <Evidence design={design} /> : null}
       {hasBigFrame ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-auto rounded-xl border border-border bg-muted/30 p-2">
           {received ? (
@@ -1349,7 +1471,9 @@ function OneBig({
           ))}
         </div>
       ) : null}
+      {evidenceBig ? null : <Evidence design={design} />}
       {received || beside || !item ? null : <MessageBefore design={design} />}
+      <OriginalContext design={design} />
       <OptionBar design={design} />
     </div>
   );
@@ -1494,6 +1618,7 @@ function Board({ design }: { design: Design }) {
   const left = (
     <>
       <CardBody design={design} />
+      <Evidence design={design} />
       {design.model.received !== null || design.looks.some((look) => look.loose) ? (
         <>
           <CameIn design={design} stacked />
@@ -1502,9 +1627,10 @@ function Board({ design }: { design: Design }) {
         </>
       ) : design.model.message !== null || design.loading ? (
         <MessageBefore design={design} />
-      ) : design.body === null || design.onOpenPage ? (
+      ) : (design.body === null || design.onOpenPage) && design.evidence.length === 0 ? (
         <NothingBefore design={design} />
       ) : null}
+      <OriginalContext design={design} />
     </>
   );
   const dots: CSSProperties = {

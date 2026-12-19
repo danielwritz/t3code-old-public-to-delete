@@ -773,6 +773,8 @@ function QuestionCard({
   const showSubmit = !needsThread && (question?.multiSelect === true || progress.usingCustomAnswer);
   const showStepButtons = showSubmit || (!needsThread && progress.questionIndex > 0);
 
+  // One question request: its own viewer, so nothing from another card's view carries over.
+  const questionDecisionKey = `${thread.environmentId}\u0000${thread.threadId}\u0000${input.requestId}`;
   const designAreaProps = {
     asker: card.owner ? `${card.owner.title} · ${card.title}` : card.title,
     thread,
@@ -801,7 +803,12 @@ function QuestionCard({
 
   if (inlineOnClose) {
     return question ? (
-      <QuestionDesignArea inline onClose={inlineOnClose} {...designAreaProps} />
+      <QuestionDesignArea
+        key={questionDecisionKey}
+        inline
+        onClose={inlineOnClose}
+        {...designAreaProps}
+      />
     ) : null;
   }
 
@@ -897,7 +904,12 @@ function QuestionCard({
         </p>
       ) : null}
       {design?.open && question ? (
-        <QuestionDesignArea from={design.open} onClose={design.onClose} {...designAreaProps} />
+        <QuestionDesignArea
+          key={questionDecisionKey}
+          from={design.open}
+          onClose={design.onClose}
+          {...designAreaProps}
+        />
       ) : null}
     </CardFrame>
   );
