@@ -7,7 +7,7 @@ import { noteBrief } from "./designEvidence.logic";
 
 /**
  * A dense decision note opens as its first two whole sentences and its warnings, with the full
- * note one click away. Short notes render as written. Only one copy is ever on screen.
+ * note one click away. Short notes and one-way notes render as written. Only one copy is ever on screen.
  */
 export function CardNote({
   body,
@@ -16,6 +16,7 @@ export function CardNote({
   toggleClassName,
   renderFull,
   renderLinks,
+  oneWay = false,
 }: {
   body: string;
   className?: string | undefined;
@@ -25,9 +26,11 @@ export function CardNote({
   renderFull: (body: string, opened: boolean) => ReactNode;
   /** Renders the note's own links, joined as one markdown line. */
   renderLinks: (markdown: string) => ReactNode;
+  /** A one-way card's warnings and drafts take many shapes, so its note is never shortened. */
+  oneWay?: boolean | undefined;
 }) {
   const [expandedBody, setExpandedBody] = useState<string | null>(null);
-  const brief = noteBrief(body);
+  const brief = oneWay ? null : noteBrief(body);
   if (brief === null) return <>{renderFull(body, false)}</>;
   const expanded = expandedBody === body;
   return (

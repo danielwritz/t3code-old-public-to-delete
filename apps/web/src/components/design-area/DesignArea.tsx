@@ -1205,6 +1205,7 @@ function CardBody({ design, compact = false }: { design: Design; compact?: boole
     <div data-design-card-body className="flex shrink-0 flex-col gap-1">
       <CardNote
         body={body}
+        oneWay={design.oneWay}
         briefClassName="rounded-xl border border-border bg-card px-3 py-2 text-sm"
         toggleClassName="px-1"
         renderFull={(text, opened) => (
