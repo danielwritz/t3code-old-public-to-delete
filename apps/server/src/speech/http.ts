@@ -30,6 +30,7 @@ import {
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
+import { judgeVoiceReadout } from "./voiceReadoutGate.ts";
 import * as VoiceConversation from "./voiceConversation.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as OpenRouterSignIn from "./OpenRouterSignIn.ts";
@@ -511,6 +512,20 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
                 ),
               ),
             );
+        }),
+      )
+      .handle(
+        "readoutGate",
+        Effect.fn("environment.voice.readoutGate")(function* (args) {
+          yield* guard(args.endpoint.identifier);
+          const verdict = yield* judgeVoiceReadout(args.payload);
+          yield* Effect.annotateCurrentSpan({
+            "readout.tier": verdict.tier,
+            "readout.decision": verdict.decision,
+            "readout.reason": verdict.reason,
+            "readout.latency_ms": verdict.latencyMs,
+          });
+          return verdict;
         }),
       )
       .handle(

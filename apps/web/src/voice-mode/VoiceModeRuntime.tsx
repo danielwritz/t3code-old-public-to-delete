@@ -62,6 +62,7 @@ import {
 } from "./assistant/voiceFastConversation";
 import { createAppFastConversation } from "./assistant/voiceFastConversationHost";
 import { fastConversationCalls } from "./assistant/voiceFastSupport";
+import { appReadoutJudge, cueReadout } from "./assistant/voiceReadoutGateClient";
 import {
   decideReadout,
   readoutTier0,
@@ -120,6 +121,7 @@ export interface VoiceRuntimeDrivers {
     | "stopWhispersForThread"
   >;
   readonly playChime: typeof playSoftVoiceChime;
+  readonly readoutJudge: typeof appReadoutJudge;
   /** Asks the local voice server (port 8879) whether free local Kokoro is ready. */
   readonly probeLocalKokoro: typeof probeLocalKokoroTts;
   /** Hands-free stitch hold in ms (defaults to `STITCH_GRACE_MS`); 0 sends every clip at once. */
@@ -145,6 +147,7 @@ const DEFAULT_RUNTIME_DRIVERS: VoiceRuntimeDrivers = {
   openThreadBySpeech: openAppVoiceThreadBySpeech,
   narrationQueue: voiceNarrationQueue,
   playChime: playSoftVoiceChime,
+  readoutJudge: appReadoutJudge,
   probeLocalKokoro: probeLocalKokoroTts,
   createFastConversation: createAppFastConversation,
   screenSight: appScreenSightDriver,
@@ -460,10 +463,7 @@ function VoiceThreadWatcher({
         });
       }
     };
-    const chimeAllowed = () => {
-      const now = useVoiceModeStore.getState();
-      return now.settings.speakerChimes && !now.speakerMuted && !now.sessions[threadKey]?.muted;
-    };
+    const judge = drivers.readoutJudge(threadRef.environmentId, title);
     // A reply the user asked for streams as before. Any other reply is held until the gate
     // decides, so its first sentence never plays before the gate has read it.
     const gateReply = (
@@ -487,14 +487,20 @@ function VoiceThreadWatcher({
           { kind: "reply", origin, text: item.text, final: !item.streaming },
           (verdict) => {
             if (gates.get(itemId) !== current) return;
+            const live = useVoiceModeStore.getState().sessions[threadKey];
+            if (!live || live.joinedAt !== currentSession.joinedAt) {
+              gates.delete(itemId);
+              return;
+            }
             current.decision = verdict.decision;
             if (verdict.decision === "speak") speakReply(current.held);
-            else if (verdict.decision === "brief_chime" && chimeAllowed()) {
-              drivers.playChime("ready");
+            else if (verdict.decision === "brief_chime") {
+              cueReadout(threadKey, title, drivers.playChime, (line) => speakReply([line]));
             }
             current.held = [];
             if (current.ended) gates.delete(itemId);
           },
+          judge,
         );
       }
       if (gate.ended && gate.decision !== null) gates.delete(itemId);
