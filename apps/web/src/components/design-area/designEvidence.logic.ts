@@ -409,26 +409,31 @@ const LINE_LIMIT = 6;
 const PARAGRAPH_LIMIT = 3;
 const BRIEF_LIMIT = 280;
 const WARNING =
-  /^\s*(?:[-*+>]\s+)?(?:\*\*|__)?(?:⚠️?|warning\b|caution\b|important\b|danger\b|heads up\b|do not\b|don't\b|never\b|rollback\b|roll back\b)/i;
+  /^\s*(?:[-*+>]\s+)?(?:\*\*|__)?(?:⚠️?|warning\b|caution\b|important\b|danger\b|heads up\b|do not\b|don't\b|never\b)/i;
+const ROLLBACK = /\broll ?back\b/i;
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
+const HEADING = /^\s*#{1,6}\s/;
 
-/** The note without fenced blocks and quotes: drafts and code never make a note long. */
-function proseOf(body: string) {
-  const lines: string[] = [];
+/** The note's prose, and what drafts, quotes and code hold: those never make a note long. */
+function splitProse(body: string) {
+  const prose: string[] = [];
+  const rest: string[] = [];
   let fence: string | null = null;
   for (const line of body.split(/\r?\n/)) {
     const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (fence !== null) {
       if (open && open[1]!.startsWith(fence)) fence = null;
+      rest.push(line);
       continue;
     }
     if (open) {
       fence = open[1]!;
       continue;
     }
-    if (/^ {0,3}>/.test(line)) continue;
-    lines.push(line);
+    if (/^ {0,3}>/.test(line)) rest.push(line);
+    else prose.push(line);
   }
-  return lines;
+  return { prose, rest };
 }
 
 const plainText = (line: string) =>
@@ -441,7 +446,7 @@ const plainText = (line: string) =>
 export interface NoteBrief {
   /** Whole sentences that say the action and scope. */
   readonly lead: string;
-  /** Warning lines kept verbatim above the fold. */
+  /** Rollbacks first, then warning lines, kept whole above the fold. */
   readonly warnings: ReadonlyArray<string>;
   /** The note's own links, as markdown, so none is hidden behind the fold. */
   readonly links: ReadonlyArray<string>;
@@ -450,14 +455,50 @@ export interface NoteBrief {
 const LINK = /(?<!!)\[[^\]]+\]\(\s*(?:<[^>\n]+>|[^\s)]+)(?:\s+"[^"\n]*")?\s*\)/g;
 const HAS_LINK = new RegExp(LINK.source);
 const SENTENCE = /[\s\S]*?[.!?]+["')\]]*(?=\s|$)/g;
+/** A sentence, or a paragraph's last words when they end without a full stop. */
+const PIECE = /\S[\s\S]*?(?:[.!?]+["')\]]*(?=\s|$)|$)/g;
+const MAX_WARNINGS = 3;
 
 /**
- * A dense note's first two complete sentences, its warnings and its links; null for a note short
- * enough to show whole. A sentence is never cut, and drafts, quotes and code never count.
+ * Every rollback the prose gives, each kept whole: a list item or a line that opens with it as
+ * written, otherwise the sentence that holds it. Null when one cannot be shown whole above the
+ * fold, so the note shows in full instead.
+ */
+function rollbacksOf(paragraphs: ReadonlyArray<string>, rest: ReadonlyArray<string>) {
+  if (rest.some((line) => ROLLBACK.test(line))) return null;
+  const kept: string[] = [];
+  for (const part of paragraphs) {
+    // A list item or heading starts a block; other lines run on, as a wrapped sentence does.
+    const blocks: string[][] = [];
+    for (const line of part.split("\n")) {
+      if (blocks.length === 0 || LIST_ITEM.test(line) || HEADING.test(line)) blocks.push([line]);
+      else blocks.at(-1)!.push(line);
+    }
+    for (const lines of blocks) {
+      const block = lines.join("\n");
+      if (!ROLLBACK.test(block)) continue;
+      if (HEADING.test(block) || HAS_LINK.test(block)) return null;
+      const plain = lines.map(plainText).join(" ");
+      const whole =
+        LIST_ITEM.test(block) || WARNING.test(block) || /^(?:\S+\s+)?roll ?back\b/i.test(plain);
+      kept.push(
+        ...(whole ? [plain] : (plain.match(PIECE) ?? []).filter((piece) => ROLLBACK.test(piece))),
+      );
+    }
+  }
+  // A rollback that ends on a colon points at text the brief would leave out.
+  if (kept.length > MAX_WARNINGS || kept.some((piece) => piece.trim().endsWith(":"))) return null;
+  return kept.map((piece) => piece.trim());
+}
+
+/**
+ * A dense note's first two complete sentences, its warnings, its rollback and its links; null for
+ * a note short enough to show whole. A sentence is never cut, and drafts, quotes and code never
+ * count.
  */
 export function noteBrief(body: string | null): NoteBrief | null {
   if (!body?.trim()) return null;
-  const prose = proseOf(body);
+  const { prose, rest } = splitProse(body);
   const nonblank = prose.filter((line) => line.trim() !== "");
   const visible = nonblank.map(plainText).join(" ").length;
   const paragraphs = prose
@@ -471,16 +512,27 @@ export function noteBrief(body: string | null): NoteBrief | null {
   ) {
     return null;
   }
-  const warnings = nonblank.filter((line) => WARNING.test(line)).map(plainText);
+  const rollbacks = rollbacksOf(paragraphs, rest);
+  if (rollbacks === null) return null;
+  const shownElsewhere = (text: string) => rollbacks.some((rollback) => rollback.includes(text));
+  const warnings = [
+    ...rollbacks,
+    ...nonblank
+      .filter((line) => WARNING.test(line))
+      .map(plainText)
+      .filter((line) => !shownElsewhere(line)),
+  ].slice(0, MAX_WARNINGS);
   // Headings, warnings and link lines say no action of their own.
   const sentences = paragraphs.flatMap((part) => {
     const text = part
       .split(/\n/)
-      .filter((line) => !/^\s*#{1,6}\s/.test(line) && !WARNING.test(line) && !HAS_LINK.test(line))
+      .filter((line) => !HEADING.test(line) && !WARNING.test(line) && !HAS_LINK.test(line))
       .map(plainText)
       .join(" ")
       .trim();
-    return (text.match(SENTENCE) ?? []).map((sentence) => sentence.trim());
+    return (text.match(SENTENCE) ?? [])
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => !ROLLBACK.test(sentence) && !shownElsewhere(sentence));
   });
   let lead = "";
   for (const sentence of sentences.slice(0, 2)) {
@@ -491,5 +543,5 @@ export function noteBrief(body: string | null): NoteBrief | null {
   // With no whole sentence that fits, a brief would hide the note's point: show it whole.
   if (lead === "") return null;
   const links = [...new Set(nonblank.flatMap((line) => line.match(LINK) ?? []))];
-  return { lead, warnings: warnings.slice(0, 3), links };
+  return { lead, warnings, links };
 }
