@@ -593,6 +593,7 @@ export function WorkflowDecisionCardSurface({
             <div className="px-3 pt-1.5 text-foreground/85">
               <CardNote
                 body={card.body}
+                oneWay={card.clickOnly}
                 briefClassName="text-xs"
                 renderFull={(text) => (
                   <ChatMarkdown

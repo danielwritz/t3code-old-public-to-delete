@@ -777,6 +777,13 @@ it("keeps a short note whole, and opens a dense note on a brief with an accessib
   await expect.element(area.getByRole("button", { name: "Show full note" })).toBeVisible();
   await userEvent.keyboard("2");
   expect(props.onPick).toHaveBeenCalledWith("Green");
+
+  // A one-way card never opens on a brief: its whole note stays in the note box as before.
+  await screen.rerender(<Opener {...props} entries={[gardenPage]} body={longBody} oneWay />);
+  await expect.element(area.getByText("Note 8:", { exact: false })).toBeInTheDocument();
+  expect(area.element().querySelector("[data-design-card-brief]")).toBeNull();
+  const fullNote = area.element().querySelector("[data-design-card-body-content]");
+  expect(fullNote?.textContent).toContain("Note 8:");
 });
 
 it("toggles Full width and Split beside the Tasks panel, and hides the toggle on mobile or inline", async () => {
