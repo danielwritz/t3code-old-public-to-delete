@@ -112,6 +112,10 @@ describe("WorkflowDecisionCards", () => {
           choices: ["Publish live", "Hold"],
           data: {
             kind: "one-way",
+            body: Array.from(
+              { length: 8 },
+              (_, index) => `Step ${index + 1}: the porch lamp listing changes.`,
+            ).join("\n\n"),
             clickOnly: true,
             choiceMeta: [
               { value: "Publish live", recommended: true },
@@ -139,6 +143,11 @@ describe("WorkflowDecisionCards", () => {
       .element(screen.getByText("Blocked 1 unauthorized agent answer attempt."))
       .toBeVisible();
     await expect.element(screen.getByText("Recommended")).not.toBeInTheDocument();
+    // A one-way note is never shortened to a brief: its last line shows with no toggle.
+    await expect.element(screen.getByText("Step 8:", { exact: false })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Show full note" }))
+      .not.toBeInTheDocument();
 
     // First click arms confirmation only — does NOT submit!
     await screen.getByRole("button", { name: "Publish live" }).click();
