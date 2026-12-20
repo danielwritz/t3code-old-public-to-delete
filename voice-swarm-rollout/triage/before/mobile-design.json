@@ -1,0 +1,34 @@
+{
+  "image": "mobile-design.png",
+  "side": "before",
+  "viewport": "390x844",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "one_way_banner": {
+      "x": 16,
+      "y": 114,
+      "w": 358,
+      "h": 32
+    },
+    "design_choices": {
+      "x": 16,
+      "y": 402,
+      "w": 358,
+      "h": 302.25
+    }
+  },
+  "visibleText": "Tasks\nNeeds you · 3\nNeeds you\n·\n3\nGarden Fence\nOrder the cedar garden fence boards?\nOpen thread\nReviewing in Design Area\nClose\nOne-way action · click to confirm in T3\nLumber yard total is $340 for twelve cedar boards with Friday morning drop-off. Warning: custom cuts cannot be refunded once the mill starts cutting at noon. Both quotes include matching brass latches and stainless deck screws for the east gate. The second yard matched the lumber grade but delivers four days later on Tuesday.\nPick a look\nOrder the cedar garden fence boards?\nOrder cedar boards\nHold quote\nAsk back\nPorch Lamp\nPick the warm porch lamp bulb?\nOpen thread\nBoth bulbs fit the existing brass sconce and ship in two days.\nWarm 2700K\nRecommended\nDaylight 4000K\nAsk back\nRain Chart\nPost the weekly rain chart now?\nOpen thread\nAll three garden gauges synced 42 mm for the week. Club notice prints at noon.\nPost chart\nRecommended\nWait for east gauge\nAsk back\nTasks\nOpen thread\nPick a look\nGarden Fence\n·\nDecision\nOrder the cedar garden fence boards?\nOne-way action: buttons stay locked here. Pick your choice on the card in Tasks, then click Confirm.\nLumber yard total is $340 for twelve cedar boards with Friday morning drop-off. Warning: custom cuts cannot be refunded once the mill starts cutting at noon. Both quotes include matching brass latches and stainless deck screws for the east gate. The second yard matched the lumber grade but delivers four days later on Tuesday.\nLoading what came before…\nOrder cedar boards\nChoose\nHold quote\nChoose"
+}

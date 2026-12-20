@@ -1,0 +1,46 @@
+{
+  "image": "mobile-design.png",
+  "side": "after",
+  "viewport": "390x844",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "orbs": {
+      "x": 183,
+      "y": 685,
+      "w": 86,
+      "h": 52
+    },
+    "status_row": {
+      "x": 98.8,
+      "y": 651,
+      "w": 200.39,
+      "h": 28
+    },
+    "design_options": {
+      "x": 16,
+      "y": 321.19,
+      "w": 323.84,
+      "h": 30
+    },
+    "design_footer": {
+      "x": 0,
+      "y": 789,
+      "w": 390,
+      "h": 55
+    }
+  },
+  "visibleText": "Tasks · Guided Review\nPorch Lamp\nBack to chat\nSide by side\nOpen thread\nPorch Lamp · Decision\nChoose the porch lamp bulb warmth for Friday\nWarm 2700K\nDaylight 4000K\nChoose Warm 2700K\nChoose Daylight 4000K\nPrevious\nSubmit answer\nDismiss\nSight · Capturing"
+}

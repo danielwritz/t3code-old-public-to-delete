@@ -1,0 +1,52 @@
+{
+  "image": "mobile-chat.png",
+  "side": "before",
+  "viewport": "390x844",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "orbs": {
+      "x": 28,
+      "y": 706,
+      "w": 102,
+      "h": 40
+    },
+    "status_row": {
+      "x": 28,
+      "y": 640,
+      "w": 202.66,
+      "h": 60
+    },
+    "sight": {
+      "x": 28,
+      "y": 640,
+      "w": 118.03,
+      "h": 28
+    },
+    "composer": {
+      "x": 16,
+      "y": 754,
+      "w": 358,
+      "h": 74
+    },
+    "header": {
+      "x": 0,
+      "y": 0,
+      "w": 390,
+      "h": 48
+    }
+  },
+  "visibleText": "Porch Lamp\nVoice call active\nCheck whether the warm brass porch lamp bulbs arrive before Friday.\nThe warm 2700K porch bulbs ship Thursday afternoon. Two spare brass hooks are already in the shed cabinet.\nReply to Porch Lamp\nEnter to send\nSend\nSight\nStarted\n·\nGarden Fence"
+}

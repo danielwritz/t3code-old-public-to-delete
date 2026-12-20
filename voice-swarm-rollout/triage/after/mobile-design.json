@@ -1,0 +1,40 @@
+{
+  "image": "mobile-design.png",
+  "side": "after",
+  "viewport": "390x844",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "one_way_confirm": {
+      "x": 0,
+      "y": 620.75,
+      "w": 390,
+      "h": 136.25
+    },
+    "card_note_bar": {
+      "x": 0,
+      "y": 757,
+      "w": 390,
+      "h": 87
+    },
+    "one_way_banner": {
+      "x": 16,
+      "y": 114,
+      "w": 358,
+      "h": 32
+    }
+  },
+  "visibleText": "Tasks\nNeeds you · 3\nNeeds you\n·\n3\nGuided Triage\n3 cards\nUrgent\nRain Chart\nPost the weekly rain chart now?\nOpen thread\nAll three garden gauges synced 42 mm for the week. Club notice prints at noon.\nPost chart\nRecommended\nWait for east gauge\nAsk back\nPorch Lamp\nPick the warm porch lamp bulb?\nOpen thread\nBoth bulbs fit the existing brass sconce and ship in two days.\nWarm 2700K\nRecommended\nDaylight 4000K\nAsk back\nGarden Fence\nOrder the cedar garden fence boards?\nReviewing in Design Area\nShow card\nClose\nTasks\nOpen thread\nPick a look\nGarden Fence\n·\nDecision\nOrder the cedar garden fence boards?\nOne-way action: pick a choice, then click Confirm. Keys never answer.\nLumber yard total is $340 for twelve cedar boards with Friday morning drop-off. Warning: custom cuts cannot be refunded once the mill starts cutting at noon. Both quotes include matching brass latches and stainless deck screws for the east gate. The second yard matched the lumber grade but delivers four days later on Tuesday.\nLoading what came before…\nOrder cedar boards\nSelected\nHold quote\nChoose\nConfirm “Order cedar boards”?\nCancel\nConfirm \"Order cedar boards\"\nSpeak note to card\nAsk back"
+}

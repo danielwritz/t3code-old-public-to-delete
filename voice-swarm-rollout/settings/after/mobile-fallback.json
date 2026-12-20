@@ -1,0 +1,64 @@
+{
+  "image": "mobile-fallback.png",
+  "side": "after",
+  "viewport": "390x844",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "clarity_section": {
+      "x": 71,
+      "y": 204,
+      "w": 286,
+      "h": 370
+    },
+    "tts_status": {
+      "x": 160.7,
+      "y": 241,
+      "w": 88.5,
+      "h": 20
+    },
+    "reprobe": {
+      "x": 271.91,
+      "y": 241,
+      "w": 74.09,
+      "h": 20
+    },
+    "loudness_boost": {
+      "x": 82,
+      "y": 310,
+      "w": 264,
+      "h": 51.5
+    },
+    "adaptive_pause": {
+      "x": 82,
+      "y": 371.5,
+      "w": 264,
+      "h": 51.5
+    },
+    "wispr_autopause": {
+      "x": 82,
+      "y": 433,
+      "w": 264,
+      "h": 68
+    },
+    "triage_order": {
+      "x": 82,
+      "y": 531,
+      "w": 264,
+      "h": 32
+    }
+  },
+  "visibleText": "Porch Lamp\nVoice call settings\nPorch Lamp thread open while adjusting voice speed and clarity controls.\nVoice mode settings\nTest voice\nVoice speed & clarity\nActive voice\nSystem Voice\nRe-check\nKokoro Local (:8879) not reached. Using System Voice.\nVoice loudness boost\nKeeps speech clear and even over game or browser sound\nAdaptive pause timing\nSends short commands faster (0.9 s) and waits longer mid-thought\nAuto-pause while typing / Wispr Flow\nPauses voice mic while typing or dictating in a card note\nTasks triage order\nLeverage (highest impact)\nVoice input\nT3 transcription\nAuto (Direct on Neon/Astra, T3 STT else)\nMic mode\nHands-free\nPause before send\nNormal (1.5s)\nStitch pauses\nCombines back-to-back clips when you pause mid-thought\nMic sensitivity\nNormal\nNarration voice\nAuto (best ready)\n1.05×\nOrb shape & colour\nFor \"Porch Lamp\". Auto follows the default.\nSpeak up when background work is ready\nWhisper thinking aloud while agent thinks\nInterrupt agent when I start talking\nSpoken reply length\nBrief (1–3 sentences)\nScreen sight\nOn a call, pictures and clips of your window go to Claude, Codex, and Gemini threads, which send them to Anthropic, OpenAI, and Google. Other models never get them.\nAllow Gemini threads\nGemini and Antigravity threads may get Screen sight clips too. They send them to Google's servers. Other models stay blocked.\nSpoken acknowledgments\nPlays a quick \"on it\" before tasks run\nSoft chimes on speaker switch\nRecord calls on this PC\nOnly in the T3 Code desktop app."
+}

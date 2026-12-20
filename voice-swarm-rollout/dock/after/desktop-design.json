@@ -1,0 +1,46 @@
+{
+  "image": "desktop-design.png",
+  "side": "after",
+  "viewport": "1280x800",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 1280,
+      "height": 800
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "orbs": {
+      "x": 1068,
+      "y": 676,
+      "w": 96,
+      "h": 60
+    },
+    "status_row": {
+      "x": 481.25,
+      "y": 646,
+      "w": 181.48,
+      "h": 24
+    },
+    "design_options": {
+      "x": 16,
+      "y": 446.25,
+      "w": 323.84,
+      "h": 30
+    },
+    "design_footer": {
+      "x": 0,
+      "y": 745,
+      "w": 920,
+      "h": 55
+    }
+  },
+  "visibleText": "Tasks · Guided Review\nPorch Lamp\nBack to chat\nSide by side\nOpen thread\nPorch Lamp · Decision\nChoose the porch lamp bulb warmth for Friday\nWarm 2700K\nDaylight 4000K\nChoose Warm 2700K\nChoose Daylight 4000K\nPrevious\nSubmit answer\nDismiss\nTasks · 3 waiting\nPorch Lamp\nShowing in Design Area\nGarden Fence\nConfirm cedar board order\nRain Chart\nPublish weekly gauge summary\nSight · Capturing"
+}

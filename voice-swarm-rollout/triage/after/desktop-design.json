@@ -1,0 +1,58 @@
+{
+  "image": "desktop-design.png",
+  "side": "after",
+  "viewport": "1280x800",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 1280,
+      "height": 800
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "triage_bar": {
+      "x": 902,
+      "y": 96,
+      "w": 366,
+      "h": 60
+    },
+    "triage_badge": {
+      "x": 1047.77,
+      "y": 103,
+      "w": 71.88,
+      "h": 16
+    },
+    "collapsed_card": {
+      "x": 902,
+      "y": 612,
+      "w": 366,
+      "h": 70
+    },
+    "one_way_confirm": {
+      "x": 0,
+      "y": 612.75,
+      "w": 890,
+      "h": 116.25
+    },
+    "card_note_bar": {
+      "x": 0,
+      "y": 729,
+      "w": 890,
+      "h": 71
+    },
+    "design_choices": {
+      "x": 16,
+      "y": 256.25,
+      "w": 423,
+      "h": 322.81
+    }
+  },
+  "visibleText": "Everything\nGarden Workspace · 3 waiting\nThree garden decisions wait in Tasks: Rain Chart (urgent), Porch Lamp (quick pick), and Garden Fence (one-way order).\nTasks\nNeeds you · 3\nNeeds you\n·\n3\nGuided Triage · 3 of 3\n1-Way Click\nPrev\nSkip\nSnooze\nNext\nRain Chart\nPost the weekly rain chart now?\nOpen thread\nAll three garden gauges synced 42 mm for the week. Club notice prints at noon.\nPost chart\nRecommended\nWait for east gauge\nAsk back\nPorch Lamp\nPick the warm porch lamp bulb?\nOpen thread\nBoth bulbs fit the existing brass sconce and ship in two days.\nWarm 2700K\nRecommended\nDaylight 4000K\nAsk back\nGarden Fence\nOrder the cedar garden fence boards?\nReviewing in Design Area\nShow card\nClose\nBack to chat\nSide by side\nOne big\nBoard\nFull width\nOpen thread\nPick a look\nGarden Fence\n·\nDecision\nOrder the cedar garden fence boards?\nOne-way action: pick a choice, then click Confirm. Keys never answer.\nLumber yard total is $340 for twelve cedar boards with Friday morning drop-off. Warning: custom cuts cannot be refunded once the mill starts cutting at noon. Both quotes include matching brass latches and stainless deck screws for the east gate. The second yard matched the lumber grade but delivers four days later on Tuesday.\nLoading what came before…\nOrder cedar boards\nSelected\nHold quote\nChoose\nConfirm “Order cedar boards”?\nCancel\nConfirm \"Order cedar boards\"\nSpeak note to card\nAsk back"
+}

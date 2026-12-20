@@ -1,0 +1,46 @@
+{
+  "image": "desktop-rail.png",
+  "side": "before",
+  "viewport": "1280x800",
+  "scale": 1,
+  "frame": {
+    "viewport": {
+      "width": 1280,
+      "height": 800
+    },
+    "scale": 1,
+    "scroll": {
+      "x": 0,
+      "y": 0
+    },
+    "fullPage": false,
+    "area": null
+  },
+  "spots": {
+    "needs_heading": {
+      "x": 906,
+      "y": 60,
+      "w": 86.95,
+      "h": 16
+    },
+    "top_card": {
+      "x": 902,
+      "y": 84,
+      "w": 366,
+      "h": 393.63
+    },
+    "top_text_wall": {
+      "x": 915,
+      "y": 317,
+      "w": 224,
+      "h": 81.63
+    },
+    "fence_card": {
+      "x": 902,
+      "y": 84,
+      "w": 366,
+      "h": 393.63
+    }
+  },
+  "visibleText": "Everything\nGarden Workspace · 3 waiting\nThree garden decisions wait in Tasks: Rain Chart (urgent), Porch Lamp (quick pick), and Garden Fence (one-way order).\nTasks\nNeeds you · 3\nNeeds you\n·\n3\nGarden Fence\nOrder the cedar garden fence boards?\nOpen thread\nOne-way action · click to confirm in T3\nLumber yard total is $340 for twelve cedar boards with Friday morning drop-off. Warning: custom cuts cannot be refunded once the mill starts cutting at noon. Both quotes include matching brass latches and stainless deck screws for the east gate. The second yard matched the lumber grade but delivers four days later on Tuesday.\nPick a look\nOrder the cedar garden fence boards?\nOrder cedar boards\nHold quote\nAsk back\nPorch Lamp\nPick the warm porch lamp bulb?\nOpen thread\nBoth bulbs fit the existing brass sconce and ship in two days.\nWarm 2700K\nRecommended\nDaylight 4000K\nAsk back\nRain Chart\nPost the weekly rain chart now?\nOpen thread\nAll three garden gauges synced 42 mm for the week. Club notice prints at noon.\nPost chart\nRecommended\nWait for east gauge\nAsk back"
+}
