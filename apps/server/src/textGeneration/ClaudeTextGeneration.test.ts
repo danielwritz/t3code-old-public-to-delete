@@ -465,6 +465,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
         const after = (flag: string) => args[args.indexOf(flag) + 1];
         expect(after("--input-format")).toBe("stream-json");
         expect(after("--output-format")).toBe("stream-json");
+        expect(args).toContain("--include-partial-messages");
         expect(after("--system-prompt")).toBe(instructions);
         expect(after("--tools")).toBe("");
         expect(after("--setting-sources")).toBe("");

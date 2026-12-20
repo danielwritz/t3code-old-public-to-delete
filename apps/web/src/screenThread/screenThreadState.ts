@@ -27,15 +27,47 @@ export type ScreenThreadState =
       readonly visible: boolean;
     };
 
+/** Active non-thread or overlay UI surface shown in T3 Code (Tasks page or open Design Area card). */
+export interface ActiveSurface {
+  readonly kind: "tasks" | "design-area";
+  readonly cardKey?: string | null | undefined;
+  readonly cardTitle?: string | null | undefined;
+  readonly ownerTitle?: string | null | undefined;
+  readonly activeView?: string | null | undefined;
+}
+
 interface ScreenThreadStore {
   readonly current: ScreenThreadState | null;
   readonly setCurrent: (next: ScreenThreadState | null) => void;
+  readonly activeSurface: ActiveSurface | null;
+  readonly setActiveSurface: (next: ActiveSurface | null) => void;
+  readonly clearActiveSurface: (kind?: ActiveSurface["kind"]) => void;
 }
 
 export const useScreenThreadStore = create<ScreenThreadStore>((set) => ({
   current: null,
   setCurrent: (current) => set({ current }),
+  activeSurface: null,
+  setActiveSurface: (activeSurface) => set({ activeSurface }),
+  clearActiveSurface: (kind) =>
+    set((state) => (!kind || state.activeSurface?.kind === kind ? { activeSurface: null } : state)),
 }));
+
+/** Publishes the active Tasks or Design Area surface into `useScreenThreadStore`. */
+export function setActiveSurface(next: ActiveSurface | null): void {
+  useScreenThreadStore.getState().setActiveSurface(next);
+}
+
+/** Clears the active surface (or only clears when its `kind` matches). */
+export function clearActiveSurface(kind?: ActiveSurface["kind"]): void {
+  useScreenThreadStore.getState().clearActiveSurface(kind);
+}
+
+/** True when the router pathname is the `/tasks` page (exact or nested). */
+export function isTasksPathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/tasks" || pathname.startsWith("/tasks/");
+}
 
 /** The next state, keeping `since` while the same thread stays on screen. */
 export function nextScreenThreadState(
@@ -112,6 +144,29 @@ function clockTime(epochMs: number): string {
   return new Date(epochMs).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 }
 
+function cleanField(value: string | null | undefined, max: number): string {
+  if (!value) return "";
+  const flat = value
+    .replace(/[[\]"]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/** Formats an active Tasks or Design Area surface as a plain human label (never raw internal keys). */
+export function formatActiveSurface(surface: ActiveSurface | null | undefined): string | null {
+  if (!surface) return null;
+  const base = surface.kind === "design-area" ? "Design Area" : "Tasks";
+  const cardTitle = cleanField(surface.cardTitle, 80);
+  const ownerTitle = cleanField(surface.ownerTitle, 60);
+  const activeView = cleanField(surface.activeView, 40);
+  const details: string[] = [];
+  if (ownerTitle) details.push(`from "${ownerTitle}"`);
+  if (activeView) details.push(`view: ${activeView}`);
+  const head = cardTitle ? `${base}: "${cardTitle}"` : base;
+  return details.length ? `${head} (${details.join(", ")})` : head;
+}
+
 /**
  * One line telling the thread on a call what is on the user's screen. Null when the window has
  * not reported yet. "This thread" then means the thread on screen, and the call's own thread is
@@ -120,28 +175,40 @@ function clockTime(epochMs: number): string {
 export function screenThreadNote(
   state: ScreenThreadState | null,
   call: { readonly threadRef: ScopedThreadRef; readonly title: string },
+  activeSurface?: ActiveSurface | null,
 ): string | null {
   if (!state) return null;
   const callTitle = cleanTitle(call.title);
   const callPart = `The call stays on "${callTitle}" (thread_id ${call.threadRef.threadId}).`;
+  const surfaceLabel = formatActiveSurface(activeSurface);
   if (state.kind === "none") {
+    if (surfaceLabel) {
+      if (!state.visible) {
+        // oxlint-disable-next-line t3code/no-untranslated-copy -- note sent to the agent with a spoken turn, never shown in the UI
+        return `${NOTE_START}T3 Code is not in front. Last shown: ${surfaceLabel}. ${callPart}]`;
+      }
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- note sent to the agent with a spoken turn, never shown in the UI
+      return `${NOTE_START}${surfaceLabel} in T3 Code. ${callPart}]`;
+    }
     // oxlint-disable-next-line t3code/no-untranslated-copy -- note sent to the agent with a spoken turn, never shown in the UI
     return `${NOTE_START}no thread is open in T3 Code. ${callPart}]`;
   }
   const title = cleanTitle(state.title);
   const id = state.threadRef.threadId;
   const kind = state.helper ? ", a helper thread" : "";
+  const surfacePrefix =
+    activeSurface?.kind === "design-area" && surfaceLabel ? `${surfaceLabel} over ` : "";
   if (!state.visible) {
     // oxlint-disable-next-line t3code/no-untranslated-copy -- note sent to the agent with a spoken turn, never shown in the UI
-    return `${NOTE_START}T3 Code is not in front. Last shown: "${title}" (thread_id ${id}${kind}) since ${clockTime(state.since)}. ${callPart}]`;
+    return `${NOTE_START}T3 Code is not in front. Last shown: ${surfacePrefix}"${title}" (thread_id ${id}${kind}) since ${clockTime(state.since)}. ${callPart}]`;
   }
   const onCall =
     state.threadRef.environmentId === call.threadRef.environmentId &&
     state.threadRef.threadId === call.threadRef.threadId;
   if (onCall) {
-    return `${NOTE_START}this thread, "${title}" (thread_id ${id}), since ${clockTime(state.since)}.]`;
+    return `${NOTE_START}${surfacePrefix}this thread, "${title}" (thread_id ${id}), since ${clockTime(state.since)}.]`;
   }
-  return `${NOTE_START}"${title}" (thread_id ${id}${kind}), since ${clockTime(state.since)}. "This thread" and "this one" mean that thread. ${callPart}]`;
+  return `${NOTE_START}${surfacePrefix}"${title}" (thread_id ${id}${kind}), since ${clockTime(state.since)}. "This thread" and "this one" mean that thread. ${callPart}]`;
 }
 
 /** Removes a trailing screen note, so the timeline shows only the words the user said. */
@@ -167,8 +234,13 @@ export function withScreenThreadNote(text: string, note: string | null): string 
 /** The note for a turn spoken on the call with `callRef`, from what the window last reported. */
 export function currentScreenThreadNote(callRef: ScopedThreadRef): string | null {
   const session = useVoiceModeStore.getState().sessions[scopedThreadKey(callRef)];
-  return screenThreadNote(useScreenThreadStore.getState().current, {
-    threadRef: callRef,
-    title: session?.title ?? "",
-  });
+  const { current, activeSurface } = useScreenThreadStore.getState();
+  return screenThreadNote(
+    current,
+    {
+      threadRef: callRef,
+      title: session?.title ?? "",
+    },
+    activeSurface,
+  );
 }

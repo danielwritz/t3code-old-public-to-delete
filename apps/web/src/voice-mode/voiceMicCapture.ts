@@ -19,6 +19,83 @@ export const MAX_UTTERANCE_SAMPLES = SAMPLE_RATE * 90;
 const TRAILING_SILENCE_KEEP_SAMPLES = Math.round(SAMPLE_RATE * 0.25);
 /** A short breath between two stitched clips, so speech models hear a natural pause. */
 const STITCH_GAP_MS = 180;
+/** Room noise level the detector starts from (and goes back to on `reset`). */
+const INITIAL_NOISE_FLOOR = 0.015;
+/** Highest room noise the detector will learn; louder than this is treated as voice. */
+const MAX_NOISE_FLOOR = 0.18;
+/** How many recent chunks (100 ms each) the quietest-moment tracker looks back over: 5 s. */
+const AMBIENT_WINDOW_CHUNKS = 50;
+/** Share of the gap to the quietest recent moment the floor climbs per chunk (slow, ~3 s). */
+const AMBIENT_RISE_RATE = 0.03;
+/** Slow drift rate when idle ambient sound sits between `speechStart` and `adaptiveStart`. */
+const AMBIENT_HIGH_RISE_RATE = 0.02;
+const AMBIENT_HIGH_FALL_RATE = 0.04;
+/** Live speech-to-text heard no new words for this long while sound kept the clip open. */
+export const TRANSCRIPT_STALL_MS = 1_800;
+/** Quiet after the last word at which the runtime may start speculative reply preparation. */
+export const SPECULATIVE_PREP_SILENCE_MS = 500;
+
+export type VoiceMicPausedReason = "typing";
+
+/** Custom event dispatched on `window` whenever Call Helper mic auto-pauses or resumes. */
+export const VOICE_MIC_PAUSED_EVENT = "t3:voice-mic-paused";
+
+interface ElementLike {
+  readonly tagName?: string;
+  readonly isContentEditable?: boolean;
+  readonly readOnly?: boolean;
+  readonly disabled?: boolean;
+  readonly closest?: (selector: string) => unknown;
+}
+
+function asElementLike(target: unknown): ElementLike | null {
+  return typeof target === "object" &&
+    target !== null &&
+    typeof (target as ElementLike).closest === "function"
+    ? (target as ElementLike)
+    : null;
+}
+
+/** True when `target` is inside an explicit card-note / Ask-back input (`[data-card-note-input]`). */
+export function isCardNoteInputElement(target: unknown): boolean {
+  const el = asElementLike(target);
+  if (!el?.closest) return false;
+  return el.closest('[data-card-note-input="true"], [data-card-note-input]') !== null;
+}
+
+/** True when `target` is an editable textarea, contenteditable host, or card-note input. */
+export function isEditableTypingElement(target: unknown): boolean {
+  const el = asElementLike(target);
+  if (!el) return false;
+  if (isCardNoteInputElement(el)) return true;
+  if (el.tagName?.toUpperCase() === "TEXTAREA") return !el.readOnly && !el.disabled;
+  if (el.isContentEditable === true) return true;
+  return el.closest?.('[contenteditable]:not([contenteditable="false"])') != null;
+}
+
+/** True when the Windows Wispr Flow hold-to-dictate shortcut (`Ctrl+Win`) is pressed. */
+export function isWisprShortcutEvent(
+  event: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "key">,
+): boolean {
+  if (event.ctrlKey && event.metaKey) return true;
+  if (event.ctrlKey && (event.key === "Meta" || event.key === "OS")) return true;
+  if (event.metaKey && event.key === "Control") return true;
+  return false;
+}
+
+/** Live speech-to-text progress for the clip currently being captured. */
+export interface VoiceLiveTranscriptProgress {
+  readonly words: number;
+  readonly revision: number;
+}
+
+/**
+ * Speech-band check for one chunk from its zero-crossing tone (0 deep … 1 bright, -1 quiet).
+ * Voices sit inside the band; mains hum reads as 0 and hiss or broadband noise reads as 1.
+ */
+export function isSpeechBandTone(reading: number): boolean {
+  return reading > 0.02 && reading < 0.95;
+}
 
 export interface CapturedVoiceUtterance {
   readonly pcm16k: Float32Array<ArrayBuffer>;
@@ -111,8 +188,14 @@ export class VoiceActivityDetector {
   /** Quiet chunks in a row at the end of the current speech. */
   private trailingSilentChunks = 0;
   private bargeInFrames = 0;
-  private noiseFloor = 0.015;
+  private noiseFloor = INITIAL_NOISE_FLOOR;
   private idleFrames = 0;
+  /** Levels of the most recent chunks heard while the agent was quiet (newest last). */
+  private ambient: number[] = [];
+  /** Voiced audio accumulated since the last live-STT word revision in this clip. */
+  private voicedWithoutNewWordsMs = 0;
+  private lastTranscriptRevision = -1;
+  private lastTranscriptWords = 0;
 
   reset(): void {
     this.preRoll = [];
@@ -123,10 +206,81 @@ export class VoiceActivityDetector {
     this.trailingSilentChunks = 0;
     this.bargeInFrames = 0;
     this.idleFrames = 0;
+    // A fresh mic (or a new room) learns its own noise again instead of keeping the old one.
+    this.noiseFloor = INITIAL_NOISE_FLOOR;
+    this.ambient = [];
+    this.voicedWithoutNewWordsMs = 0;
+    this.lastTranscriptRevision = -1;
+    this.lastTranscriptWords = 0;
   }
 
   get isSpeaking(): boolean {
     return this.inSpeech;
+  }
+
+  /** The room noise level the detector has learned (for tests and the debugger). */
+  get learnedNoiseFloor(): number {
+    return this.noiseFloor;
+  }
+
+  private resetSpeechTracking(): void {
+    this.silenceMs = 0;
+    this.trailingSilentChunks = 0;
+    this.voicedWithoutNewWordsMs = 0;
+    this.lastTranscriptRevision = -1;
+    this.lastTranscriptWords = 0;
+  }
+
+  private discardSpeech(): void {
+    this.inSpeech = false;
+    this.speechChunks = [];
+    this.speechSamples = 0;
+    this.bargeInFrames = 0;
+    this.resetSpeechTracking();
+  }
+
+  /** Quietest level among the last `count` ambient chunks, or null before that many arrived. */
+  private quietestRecent(count: number): number | null {
+    if (this.ambient.length < count) return null;
+    let quietest = Number.POSITIVE_INFINITY;
+    for (let index = this.ambient.length - count; index < this.ambient.length; index++) {
+      quietest = Math.min(quietest, this.ambient[index]!);
+    }
+    return quietest;
+  }
+
+  /**
+   * Learns room noise only while the agent is quiet, so narration bleed never becomes the floor.
+   * Below `speechStart` it calibrates fast (~800 ms) then drifts. When ambient sound sits above
+   * `speechStart` (game audio, loud fan) it still adapts slowly instead of freezing, and steady
+   * noise holding speech open climbs slowly toward the quietest moment of the last 5 s.
+   */
+  private learnNoise(level: number, speechStart: number, adaptiveStart: number): void {
+    this.ambient.push(level);
+    if (this.ambient.length > AMBIENT_WINDOW_CHUNKS) this.ambient.shift();
+    if (!this.inSpeech) {
+      if (level < speechStart) {
+        const alpha = this.idleFrames < 8 ? 0.35 : 0.06;
+        this.noiseFloor = Math.min(MAX_NOISE_FLOOR, this.noiseFloor * (1 - alpha) + level * alpha);
+        this.idleFrames++;
+        return;
+      }
+      if (level < adaptiveStart) {
+        const alpha = level < this.noiseFloor ? AMBIENT_HIGH_FALL_RATE : AMBIENT_HIGH_RISE_RATE;
+        this.noiseFloor = Math.max(
+          0,
+          Math.min(MAX_NOISE_FLOOR, this.noiseFloor + (level - this.noiseFloor) * alpha),
+        );
+        return;
+      }
+    }
+    const quietest = this.quietestRecent(AMBIENT_WINDOW_CHUNKS);
+    if (quietest !== null && quietest > this.noiseFloor) {
+      this.noiseFloor = Math.min(
+        MAX_NOISE_FLOOR,
+        this.noiseFloor + (quietest - this.noiseFloor) * AMBIENT_RISE_RATE,
+      );
+    }
   }
 
   pushChunk(input: {
@@ -135,6 +289,12 @@ export class VoiceActivityDetector {
     readonly silenceLimitMs: number;
     readonly agentSpeaking: boolean;
     readonly bargeInEnabled: boolean;
+    /**
+     * Live speech-to-text progress for the open clip, or null when no live STT is running.
+     * Past `TRANSCRIPT_STALL_MS` of active sound with 0 new words, the clip ends so bleed never
+     * locks `userIsTalking()` open.
+     */
+    readonly liveTranscript?: VoiceLiveTranscriptProgress | null;
   }): {
     readonly level: number;
     readonly speechStarted: boolean;
@@ -143,18 +303,36 @@ export class VoiceActivityDetector {
     readonly speechCanceled: boolean;
     readonly initialChunks: ReadonlyArray<Float32Array> | null;
     readonly utterance: CapturedVoiceUtterance | null;
+    /** Quiet since the last voiced chunk of the clip being captured (0 when not capturing). */
+    readonly silenceMs: number;
+    /** The clip ended because sound went on with no new words (speaker or game bleed). */
+    readonly stalled: boolean;
+  } {
+    const step = this.step(input);
+    return {
+      ...step,
+      silenceMs: this.inSpeech ? this.silenceMs : 0,
+      stalled: step.stalled ?? false,
+    };
+  }
+
+  private step(input: Parameters<VoiceActivityDetector["pushChunk"]>[0]): {
+    readonly level: number;
+    readonly speechStarted: boolean;
+    readonly bargeInTriggered: boolean;
+    readonly speechActive: boolean;
+    readonly speechCanceled: boolean;
+    readonly initialChunks: ReadonlyArray<Float32Array> | null;
+    readonly utterance: CapturedVoiceUtterance | null;
+    readonly stalled?: boolean;
   } {
     const level = chunkRmsLevel(input.chunk);
     const chunkMs = (input.chunk.length / SAMPLE_RATE) * 1000;
     const thresholds = vadThresholdsFor(input.sensitivity);
+    const currentAdaptiveStart = Math.max(thresholds.speechStart, this.noiseFloor * 2.4);
+    if (!input.agentSpeaking) this.learnNoise(level, thresholds.speechStart, currentAdaptiveStart);
 
     if (!this.inSpeech) {
-      // Calibrate room noise floor quickly over the first ~800 ms, then drift smoothly.
-      if (level < thresholds.speechStart) {
-        const alpha = this.idleFrames < 8 ? 0.35 : 0.06;
-        this.noiseFloor = Math.min(0.18, this.noiseFloor * (1 - alpha) + level * alpha);
-        this.idleFrames++;
-      }
       const adaptiveStart = Math.max(thresholds.speechStart, this.noiseFloor * 2.4);
 
       if (input.agentSpeaking) {
@@ -171,15 +349,18 @@ export class VoiceActivityDetector {
           };
         }
         const bargeThreshold = Math.max(thresholds.bargeInStart, this.noiseFloor * 3.0);
-        if (level >= bargeThreshold) {
+        // Only voice-like sound may cut the agent off: hum and hiss over playback never do.
+        if (
+          level >= bargeThreshold &&
+          isSpeechBandTone(zeroCrossingTone(input.chunk, SAMPLE_RATE))
+        ) {
           this.bargeInFrames++;
           this.preRoll.push(input.chunk);
           if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
           // Require ~200 ms sustained loud voice over playback to avoid speaker echo triggers.
           if (this.bargeInFrames >= 2) {
             this.inSpeech = true;
-            this.silenceMs = 0;
-            this.trailingSilentChunks = 0;
+            this.resetSpeechTracking();
             this.speechChunks = [...this.preRoll];
             this.speechSamples = this.speechChunks.reduce((n, c) => n + c.length, 0);
             this.preRoll = [];
@@ -213,8 +394,7 @@ export class VoiceActivityDetector {
 
       if (level >= adaptiveStart) {
         this.inSpeech = true;
-        this.silenceMs = 0;
-        this.trailingSilentChunks = 0;
+        this.resetSpeechTracking();
         this.speechChunks = [...this.preRoll];
         this.speechSamples = this.speechChunks.reduce((n, c) => n + c.length, 0);
         this.preRoll = [];
@@ -244,7 +424,8 @@ export class VoiceActivityDetector {
     this.speechSamples += input.chunk.length;
 
     const adaptiveContinue = Math.max(thresholds.speechContinue, this.noiseFloor * 1.8);
-    if (level >= adaptiveContinue) {
+    const voiced = level >= adaptiveContinue;
+    if (voiced) {
       this.silenceMs = 0;
       this.trailingSilentChunks = 0;
     } else {
@@ -252,7 +433,56 @@ export class VoiceActivityDetector {
       this.trailingSilentChunks++;
     }
 
+    const live = input.liveTranscript;
+    if (live) {
+      if (live.revision !== this.lastTranscriptRevision || live.words > this.lastTranscriptWords) {
+        this.lastTranscriptRevision = live.revision;
+        this.lastTranscriptWords = live.words;
+        this.voicedWithoutNewWordsMs = 0;
+      } else if (voiced) {
+        this.voicedWithoutNewWordsMs += chunkMs;
+      }
+    } else {
+      this.voicedWithoutNewWordsMs = 0;
+    }
+
     const endedBySilence = this.silenceMs >= input.silenceLimitMs;
+    // Active sound with 0 new words from live STT for too long: speaker or game bleed is holding
+    // the clip (and "the user is talking") open. Adapt the noise floor up so it stops re-opening
+    // and end the clip (cancel when 0 words were ever heard; flush if the user spoke before bleed).
+    const stalled =
+      !endedBySilence && live != null && this.voicedWithoutNewWordsMs >= TRANSCRIPT_STALL_MS;
+    if (stalled) {
+      const stallChunks = Math.max(1, Math.round(TRANSCRIPT_STALL_MS / Math.max(1, chunkMs)));
+      const quietest = this.quietestRecent(stallChunks);
+      if (quietest !== null) {
+        this.noiseFloor = Math.min(MAX_NOISE_FLOOR, Math.max(this.noiseFloor, quietest / 1.8));
+      }
+      if (live.words === 0) {
+        this.discardSpeech();
+        return {
+          level,
+          speechStarted: false,
+          bargeInTriggered: false,
+          speechActive: false,
+          speechCanceled: true,
+          initialChunks: null,
+          utterance: null,
+          stalled: true,
+        };
+      }
+      const utterance = this.flush({ trimTrailingSilence: false });
+      return {
+        level,
+        speechStarted: false,
+        bargeInTriggered: false,
+        speechActive: false,
+        speechCanceled: utterance === null,
+        initialChunks: null,
+        utterance,
+        stalled: true,
+      };
+    }
     if (endedBySilence || this.speechSamples >= MAX_UTTERANCE_SAMPLES) {
       // Only a pause leaves dead air at the end; a 90 s cut is mid-speech.
       const utterance = this.flush({ trimTrailingSilence: endedBySilence });
@@ -289,11 +519,10 @@ export class VoiceActivityDetector {
     }
     const quietMs = options?.trimTrailingSilence === true ? this.silenceMs : undefined;
     this.inSpeech = false;
-    this.silenceMs = 0;
-    this.trailingSilentChunks = 0;
     this.speechChunks = [];
     this.speechSamples = 0;
     this.bargeInFrames = 0;
+    this.resetSpeechTracking();
     if (samples < MIN_UTTERANCE_SAMPLES) return null;
     const pcm16k = concatFloat32Chunks(chunks);
     return {
@@ -374,6 +603,18 @@ export interface VoiceMicCaptureConfig {
   readonly isPttPressed: () => boolean;
   readonly getSensitivity: () => VoiceVadSensitivity;
   readonly getSilenceMs: () => number;
+  /**
+   * Adaptive end-of-turn quiet, read on every chunk (e.g. shorter after a crisp command, longer
+   * after "and…"). Falls back to `getSilenceMs` when absent.
+   */
+  readonly getSilenceLimitMs?: () => number;
+  /** Live speech-to-text progress for the open clip; null when no live STT is running. */
+  readonly getLiveTranscriptProgress?: () => VoiceLiveTranscriptProgress | null;
+  /**
+   * `true` once the user has been quiet `SPECULATIVE_PREP_SILENCE_MS` inside a clip, `false` when
+   * they speak again in the same clip. Fires only on change.
+   */
+  readonly onQuietChange?: (quiet: boolean) => void;
   readonly isAgentSpeaking: () => boolean;
   readonly isBargeInEnabled: () => boolean;
   readonly onLevel: (level: number) => void;
@@ -402,6 +643,8 @@ export class VoiceMicCapture {
   private abort: AbortController | undefined;
   private running = false;
   private detachEvaluation: (() => void) | undefined;
+  private quiet = false;
+  private pausedReason: VoiceMicPausedReason | null = null;
 
   constructor(config: VoiceMicCaptureConfig) {
     this.config = config;
@@ -409,6 +652,29 @@ export class VoiceMicCapture {
 
   isRunning(): boolean {
     return this.running;
+  }
+
+  /**
+   * Soft pause (the stream stays open so resuming is instant): chunks are ignored, and a clip
+   * already being captured is dropped, so typing or another dictation app never becomes a turn.
+   */
+  setPaused(reason: VoiceMicPausedReason | null): void {
+    if (this.pausedReason === reason) return;
+    this.pausedReason = reason;
+    if (reason === null) return;
+    const hadOpenCapture = this.vad.isSpeaking || this.wasPttPressed;
+    this.vad.reset();
+    this.pttChunks = [];
+    this.wasPttPressed = false;
+    this.setQuiet(false);
+    if (hadOpenCapture) this.config.onSpeechCancel?.();
+    this.config.onLevel(0);
+  }
+
+  private setQuiet(quiet: boolean): void {
+    if (this.quiet === quiet) return;
+    this.quiet = quiet;
+    this.config.onQuietChange?.(quiet);
   }
 
   async start(): Promise<void> {
@@ -446,6 +712,7 @@ export class VoiceMicCapture {
       node.port.onmessage = ({ data }: MessageEvent<VoiceMicChunkMessage | number | "stopped">) => {
         if (abort.signal.aborted || !this.running) return;
         if (data === "stopped") return;
+        if (this.pausedReason !== null) return;
         if (typeof data === "number") {
           this.config.onLevel(data);
           return;
@@ -553,6 +820,7 @@ export class VoiceMicCapture {
     this.vad.reset();
     this.pttChunks = [];
     this.wasPttPressed = false;
+    this.setQuiet(false);
     if (hadOpenCapture) {
       this.config.onSpeechCancel?.();
     }
@@ -582,15 +850,19 @@ export class VoiceMicCapture {
     const step = this.vad.pushChunk({
       chunk,
       sensitivity: this.config.getSensitivity(),
-      silenceLimitMs: this.config.getSilenceMs(),
+      silenceLimitMs: this.config.getSilenceLimitMs?.() ?? this.config.getSilenceMs(),
       agentSpeaking: this.config.isAgentSpeaking(),
       bargeInEnabled: this.config.isBargeInEnabled(),
+      liveTranscript: this.vad.isSpeaking
+        ? (this.config.getLiveTranscriptProgress?.() ?? null)
+        : null,
     });
     if (step.speechStarted) {
       this.config.onSpeechStart(step.bargeInTriggered, step.initialChunks ?? [chunk]);
     } else if (step.speechActive || step.utterance) {
       this.config.onSpeechChunk?.(chunk);
     }
+    this.setQuiet(step.speechActive && step.silenceMs >= SPECULATIVE_PREP_SILENCE_MS);
     if (step.speechCanceled) {
       this.config.onSpeechCancel?.();
     }

@@ -739,6 +739,79 @@ describe("Screen sight v2 reference hand-off", () => {
     expect(onBurst.mock.calls[0]![2]()).toBe(false);
   });
 
+  it("allows 10 s clock skew, tracks monotonic generations, and rejects stale >10 s refs", async () => {
+    let refCounter = 0;
+    let createdAtMs = 3_000; // 2 s earlier than deps.now() = 5_000 (daemon pre-mint / clock skew)
+    const { turns, advance } = setupV2({
+      commitRef: async () => {
+        refCounter += 1;
+        const refId = `ss_skew_${refCounter}`;
+        return {
+          ok: true,
+          allowed: true,
+          forbidden: false,
+          hasRef: true,
+          error: null,
+          blockedReason: null,
+          refId,
+          helperLine: "Rain Chart",
+          threadNote: null,
+          windowTitle: null,
+          monitorLabel: null,
+          marksCount: 0,
+          keyframesBase64: [],
+          burst: {
+            refId,
+            createdAtIso: new Date(createdAtMs).toISOString(),
+            expiresAtIso: null,
+            windowTitle: null,
+            monitorLabel: null,
+            durationMs: null,
+            cursorFocusLabel: null,
+            cursorFocusType: null,
+            keyframes: [],
+            contactSheet: null,
+            clipMp4: null,
+          },
+        };
+      },
+    });
+    const onBurst = vi.fn();
+
+    // Declining onBurst (returning false) does not consume the generation's one-shot token.
+    turns.noteUtterance({ callId: "porch", generation: 1, revision: 1 });
+    await turns.helperLine("Look at this rain chart", "porch", () => false);
+    await turns.helperLine("Look at this rain chart", "porch", onBurst);
+    expect(onBurst).toHaveBeenCalledTimes(1);
+
+    // Revision bump within the same generation keeps current() true; next generation turns it false.
+    const currentGen1 = onBurst.mock.calls[0]![2] as () => boolean;
+    turns.noteUtterance({ callId: "porch", generation: 1, revision: 3 });
+    expect(currentGen1()).toBe(true);
+
+    // Retry for the same generation never sends pixels again even if daemon returns a new refId.
+    await turns.helperLine("Look at this rain chart", "porch", onBurst);
+    expect(onBurst).toHaveBeenCalledTimes(1);
+
+    // Next generation with +2 s forward clock skew is accepted within the 10 s window.
+    createdAtMs = 7_000;
+    turns.noteUtterance({ callId: "porch", generation: 2, revision: 1 });
+    expect(currentGen1()).toBe(false);
+    await turns.helperLine("Now check the garden fence", "porch", onBurst);
+    expect(onBurst).toHaveBeenCalledTimes(2);
+
+    // Out-of-order stale generation (1 < 2) is rejected.
+    turns.noteUtterance({ callId: "porch", generation: 1, revision: 9 });
+    await turns.helperLine("Old turn", "porch", onBurst);
+    expect(onBurst).toHaveBeenCalledTimes(2);
+
+    // Ref older than 10 s is rejected even on a fresh generation.
+    advance(15_000); // nowMs = 20_000, createdAtMs = 7_000 -> 13 s old
+    turns.noteUtterance({ callId: "porch", generation: 3, revision: 1 });
+    await turns.helperLine("Stale frame check", "porch", onBurst);
+    expect(onBurst).toHaveBeenCalledTimes(2);
+  });
+
   it("injects text-only helperLine in helper_preview and attaches ref + keyframes to local Gemini when allowed", async () => {
     const requests: ScreenSightV2CommitRefRequest[] = [];
     const { turns } = setupV2({

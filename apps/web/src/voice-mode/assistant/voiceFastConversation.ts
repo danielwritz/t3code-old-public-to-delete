@@ -7,9 +7,12 @@ import type {
   OrchestrationV2ShellThreadStatus,
 } from "@t3tools/contracts";
 
+import * as Schema from "effect/Schema";
+
 import type { VoiceCallContextLine, VoiceCallHandoffContext } from "../voiceMessageFormat";
 import type { VoiceFastUsage } from "../voiceModeStore";
 import type { CallOrigin, VoiceActionReceipt } from "./actionContract";
+import { recordTurnLatency, useAssistantDebugStore } from "./assistantDebugStore";
 import {
   createCallHelper,
   type CallHelper,
@@ -18,7 +21,7 @@ import {
   type ThreadSettled,
 } from "./callHelper/callHelper";
 import { callHelperInstructions } from "./callHelper/callHelperInstructions";
-import type { HelperTag } from "./callHelper/callHelperTags";
+import { readTags, type HelperTag } from "./callHelper/callHelperTags";
 import type { VoiceCallMemorySnapshot, VoiceExchange } from "./voiceCallMemory";
 import {
   createVoiceCallRuntime,
@@ -154,12 +157,251 @@ export type CallHelperHost = (
 
 type StatusLookup = Parameters<typeof createVoiceStatusPort>[1];
 
+export interface TagPrefixStreamCallbacks {
+  readonly onTagsReady?: (tags: ReadonlyArray<HelperTag>) => void;
+  readonly onSpokenDelta?: (delta: string) => void;
+}
+
+export interface TagPrefixStreamResult {
+  readonly raw: string;
+  readonly tags: ReadonlyArray<HelperTag>;
+  readonly spoken: string;
+}
+
+export interface TagPrefixStreamParser {
+  push(chunk: string): void;
+  finish(): TagPrefixStreamResult;
+}
+
+/**
+ * Pure streaming parser for Call Helper replies where leading `{...}` tags precede spoken text.
+ * Emits parsed tags on the first spoken char, streams spoken deltas without leaking `{...}` tags,
+ * and collects the exact `raw` reply for post-turn guard checks.
+ */
+export function createTagPrefixStreamParser(
+  callbacks: TagPrefixStreamCallbacks = {},
+): TagPrefixStreamParser {
+  let raw = "";
+  let phase: "prefix" | "spoken" = "prefix";
+  let prefixBuffer = "";
+  let inTag = false;
+  let tagsEmitted = false;
+  let parsedTags: ReadonlyArray<HelperTag> = [];
+  let spoken = "";
+  let pendingSep = false;
+  let finished = false;
+
+  const emitTagsIfNeeded = () => {
+    if (tagsEmitted) return;
+    tagsEmitted = true;
+    parsedTags = readTags(prefixBuffer);
+    callbacks.onTagsReady?.(parsedTags);
+  };
+
+  const emitSpoken = (delta: string) => {
+    if (delta.length === 0) return;
+    spoken += delta;
+    callbacks.onSpokenDelta?.(delta);
+  };
+
+  return {
+    push(chunk: string): void {
+      if (finished || chunk.length === 0) return;
+      raw += chunk;
+      let i = 0;
+      while (i < chunk.length) {
+        if (phase === "prefix") {
+          if (inTag) {
+            const closeIdx = chunk.indexOf("}", i);
+            if (closeIdx === -1) {
+              prefixBuffer += chunk.slice(i);
+              return;
+            }
+            prefixBuffer += chunk.slice(i, closeIdx + 1);
+            inTag = false;
+            i = closeIdx + 1;
+            continue;
+          }
+          while (i < chunk.length && /\s/.test(chunk[i]!)) {
+            prefixBuffer += chunk[i]!;
+            i += 1;
+          }
+          if (i >= chunk.length) return;
+          if (chunk[i] === "{") {
+            inTag = true;
+            prefixBuffer += "{";
+            i += 1;
+            continue;
+          }
+          phase = "spoken";
+          emitTagsIfNeeded();
+          continue;
+        }
+
+        if (inTag) {
+          const closeIdx = chunk.indexOf("}", i);
+          if (closeIdx === -1) return;
+          inTag = false;
+          pendingSep = true;
+          i = closeIdx + 1;
+          continue;
+        }
+
+        const openIdx = chunk.indexOf("{", i);
+        const end = openIdx === -1 ? chunk.length : openIdx;
+        let slice = chunk.slice(i, end);
+        if (openIdx !== -1 && /^\s+$/.test(slice)) {
+          // Whitespace directly before a mid-reply or trailing tag: wait to see if speech follows.
+          pendingSep = true;
+          inTag = true;
+          i = openIdx + 1;
+          continue;
+        }
+        if (slice.length > 0) {
+          if (pendingSep) {
+            pendingSep = false;
+            if (spoken.length > 0 && !/\s$/.test(spoken) && !/^[\s.,!?;:)\]]/.test(slice)) {
+              slice = ` ${slice}`;
+            }
+          }
+          emitSpoken(slice);
+        }
+        if (openIdx !== -1) {
+          inTag = true;
+          i = openIdx + 1;
+        } else {
+          return;
+        }
+      }
+    },
+
+    finish(): TagPrefixStreamResult {
+      if (!finished) {
+        finished = true;
+        emitTagsIfNeeded();
+      }
+      return { raw, tags: parsedTags, spoken };
+    },
+  };
+}
+
+/** Raised when `/api/voice/converse/stream` is unavailable on an older server (404/405/501). */
+export class VoiceConverseStreamUnsupportedError extends Schema.TaggedError<VoiceConverseStreamUnsupportedError>()(
+  "VoiceConverseStreamUnsupportedError",
+  { status: Schema.Number },
+) {
+  override get message(): string {
+    return `Voice converse stream unsupported (${this.status}).`;
+  }
+}
+
+export const isVoiceConverseStreamUnsupportedError = Schema.is(VoiceConverseStreamUnsupportedError);
+
+interface ParsedStreamFrame {
+  readonly type?: unknown;
+  readonly text?: unknown;
+  readonly result?: unknown;
+  readonly detail?: unknown;
+}
+
+/**
+ * Reads an SSE (`data: {...}\n\n`) or NDJSON (`{...}\n`) response from
+ * `POST /api/voice/converse/stream`, emitting text deltas immediately and resolving with the final
+ * `EnvironmentVoiceConverseResult`.
+ */
+export async function readVoiceConverseEventStream(
+  response: Response,
+  callbacks: { readonly onDelta?: (delta: string) => void } = {},
+  signal?: AbortSignal,
+): Promise<EnvironmentVoiceConverseResult> {
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    throw new VoiceConverseStreamUnsupportedError({ status: response.status });
+  }
+  if (!response.ok || !response.body) {
+    throw new Error(`Voice converse stream failed (${response.status}).`);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal?.aborted) {
+    onAbort();
+    throw new DOMException("Aborted", "AbortError");
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let buffer = "";
+  let doneResult: EnvironmentVoiceConverseResult | null = null;
+
+  const consumeLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":")) return;
+    const jsonText = line.startsWith("data:") ? line.slice("data:".length).trim() : line;
+    if (!jsonText.startsWith("{")) return;
+    const frame = JSON.parse(jsonText) as ParsedStreamFrame;
+    if (frame.type === "delta" && typeof frame.text === "string") {
+      callbacks.onDelta?.(frame.text);
+      return;
+    }
+    if (frame.type === "done" && frame.result && typeof frame.result === "object") {
+      doneResult = frame.result as EnvironmentVoiceConverseResult;
+      return;
+    }
+    if (frame.type === "error") {
+      throw new Error(
+        typeof frame.detail === "string" && frame.detail.trim()
+          ? frame.detail
+          : "Voice conversation stream failed.",
+      );
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx = buffer.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        consumeLine(line);
+        newlineIdx = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consumeLine(buffer);
+    if (!doneResult) {
+      throw new Error("Voice conversation stream ended before returning a result.");
+    }
+    return doneResult;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+}
+
 export interface FastConversationDeps {
   readonly converse: (
     environmentId: string,
     payload: EnvironmentVoiceConverseRequest,
     signal: AbortSignal,
   ) => Promise<EnvironmentVoiceConverseResult>;
+  /**
+   * Optional streaming transport for `POST /api/voice/converse/stream`. Used automatically on Call
+   * Helper turns when `capabilities(environmentId)?.voiceConverseStream === 1` (or when
+   * `capabilities` is omitted) and falls back transparently to `converse` otherwise.
+   */
+  readonly converseStream?: (
+    environmentId: string,
+    payload: EnvironmentVoiceConverseRequest,
+    signal: AbortSignal,
+    callbacks: { readonly onDelta: (delta: string) => void },
+  ) => Promise<EnvironmentVoiceConverseResult>;
+  /** Capability lookup per environment; enables streaming only when `voiceConverseStream === 1`. */
+  readonly capabilities?: (
+    environmentId: string,
+  ) => { readonly voiceConverseStream?: number } | null | undefined;
   /** Starts a call's model early and ends it with the call; failures only cost speed. */
   readonly setSession: (
     environmentId: string,
@@ -186,6 +428,12 @@ export interface FastConversationDeps {
     tags: ReadonlyArray<HelperTag>,
     work: ReadonlyArray<CallHelperWorkAction>,
   ) => void;
+  /** Called once leading `{...}` action tags finish streaming on a Call Helper turn. */
+  readonly onTagsReady?: (callId: string, tags: ReadonlyArray<HelperTag>) => void;
+  /** Called incrementally with spoken text chunks once leading `{...}` tags finish streaming. */
+  readonly onSpokenDelta?: (callId: string, delta: string) => void;
+  /** When true, Call Helper renders `<board>` with `buildCuratedBoardDigest` + per-call delta state. */
+  readonly useCuratedDigest?: boolean;
 }
 
 /** "handoff" and "failed" both send the words to the thread as today. */
@@ -204,6 +452,8 @@ interface OpenCall extends FastConversationCall {
   readonly openedAt: number;
   /** Transcript positions of requests already sent to the thread. */
   readonly sent: Set<number>;
+  /** Active per-turn streaming callbacks (when passed to `fast.converse`). */
+  turnStreamCallbacks: TagPrefixStreamCallbacks | null;
   /** Set when the call helper runs this call. */
   running: { readonly core: CallHelper; readonly close: () => void } | null;
 }
@@ -282,6 +532,13 @@ export function createFastConversation(deps: FastConversationDeps) {
       .catch(() => {});
   };
 
+  const canStreamEnvironment = (environmentId: string): boolean => {
+    if (deps.converseStream === undefined) return false;
+    if (deps.capabilities === undefined) return true;
+    const version = deps.capabilities(environmentId)?.voiceConverseStream;
+    return typeof version === "number" && Number.isInteger(version) && version >= 1;
+  };
+
   /** The call helper for a call that opens with it on. */
   const openHelper = (call: OpenCall, host: CallHelperHost) => {
     const current = () => {
@@ -294,18 +551,68 @@ export function createFastConversation(deps: FastConversationDeps) {
     const core: CallHelper = createCallHelper({
       callThread: { threadId: call.threadId, title: call.title },
       converse: async ({ context, utterance }, signal) => {
-        const reply = await askInTime(
-          call,
-          {
-            sessionId: call.sessionId,
-            instructions: call.instructions,
-            context,
-            utterance,
-            helper: "call",
-          },
-          signal,
-          CALL_HELPER_REPLY_LIMIT_MS,
-        );
+        const payload: EnvironmentVoiceConverseRequest = {
+          sessionId: call.sessionId,
+          instructions: call.instructions,
+          context,
+          utterance,
+          helper: "call",
+        };
+        let reply: EnvironmentVoiceConverseResult;
+        const turnStartMs = performance.now();
+        let firstDeltaMs: number | null = null;
+        let usedStream = false;
+        if (canStreamEnvironment(call.environmentId)) {
+          const turnCallbacks = current()?.turnStreamCallbacks ?? null;
+          const parser = createTagPrefixStreamParser({
+            onTagsReady: (tags) => {
+              deps.onTagsReady?.(call.callId, tags);
+              turnCallbacks?.onTagsReady?.(tags);
+            },
+            onSpokenDelta: (delta) => {
+              if (firstDeltaMs === null) firstDeltaMs = performance.now();
+              deps.onSpokenDelta?.(call.callId, delta);
+              turnCallbacks?.onSpokenDelta?.(delta);
+            },
+          });
+          let sawDelta = false;
+          try {
+            reply = await askInTimeStream(
+              call,
+              payload,
+              signal,
+              CALL_HELPER_REPLY_LIMIT_MS,
+              (delta) => {
+                sawDelta = true;
+                parser.push(delta);
+              },
+            );
+            usedStream = true;
+            parser.finish();
+          } catch (error) {
+            if (!sawDelta && isVoiceConverseStreamUnsupportedError(error)) {
+              reply = await askInTime(call, payload, signal, CALL_HELPER_REPLY_LIMIT_MS);
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          reply = await askInTime(call, payload, signal, CALL_HELPER_REPLY_LIMIT_MS);
+        }
+        if (utterance.trim().length > 0) {
+          const debugTurnId = useAssistantDebugStore.getState().currentTurnId;
+          if (debugTurnId) {
+            const totalMs = Math.max(0, Math.round(performance.now() - turnStartMs));
+            const ttftMs =
+              firstDeltaMs !== null ? Math.max(0, Math.round(firstDeltaMs - turnStartMs)) : null;
+            recordTurnLatency({
+              turnId: debugTurnId,
+              wait4HelperMs: usedStream && ttftMs !== null ? ttftMs : totalMs,
+              route: usedStream ? "streamed_sonnet" : "buffered_sonnet",
+              ...(ttftMs !== null ? { routeTtftMs: ttftMs } : {}),
+            });
+          }
+        }
         const open = current();
         if (reply.usage && open) {
           open.usage = addUsage(open.usage, reply.usage, reply.warm);
@@ -350,6 +657,7 @@ export function createFastConversation(deps: FastConversationDeps) {
       ...(deps.onHelperActions
         ? { onActions: (tags, work) => deps.onHelperActions?.(call.callId, tags, work) }
         : {}),
+      ...(deps.useCuratedDigest === undefined ? {} : { useCuratedDigest: deps.useCuratedDigest }),
     });
     call.running = { core, close: actions.close };
     callsWithHelper.set(call.callId, core);
@@ -380,6 +688,35 @@ export function createFastConversation(deps: FastConversationDeps) {
     );
   };
 
+  /** Streaming twin of `askInTime`, forwarding incremental text deltas while enforcing the turn timeout. */
+  const askInTimeStream = (
+    call: OpenCall,
+    payload: EnvironmentVoiceConverseRequest,
+    signal: AbortSignal,
+    limitMs: number,
+    onDelta: (delta: string) => void,
+  ) => {
+    const converseStream = deps.converseStream;
+    if (!converseStream) return askInTime(call, payload, signal, limitMs);
+    const limit = new AbortController();
+    const stop = () => limit.abort();
+    signal.addEventListener("abort", stop, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        limit.abort();
+        reject(new Error("The fast helper took too long."));
+      }, limitMs);
+    });
+    return Promise.race([
+      converseStream(call.environmentId, payload, limit.signal, { onDelta }),
+      late,
+    ]).finally(() => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+    });
+  };
+
   const model: VoiceConversationModel = {
     respond: async ({ callId, utterance, memory, signal }) => {
       const call = calls.get(callId);
@@ -398,6 +735,7 @@ export function createFastConversation(deps: FastConversationDeps) {
         toVoiceCallSnapshot({ callId, scope, memory, nowMs: now(), toIso, timeZone }),
       );
       let reply: EnvironmentVoiceConverseResult;
+      const bufferedStartMs = performance.now();
       try {
         reply = await askInTime(
           call,
@@ -410,6 +748,14 @@ export function createFastConversation(deps: FastConversationDeps) {
         call.outcome = "failed";
         deps.onError?.(callId, error instanceof Error ? error.message : String(error));
         return { speech: HANDOFF_LINE, intent: null };
+      }
+      const debugTurnId = useAssistantDebugStore.getState().currentTurnId;
+      if (debugTurnId) {
+        recordTurnLatency({
+          turnId: debugTurnId,
+          wait4HelperMs: Math.max(0, Math.round(performance.now() - bufferedStartMs)),
+          route: "buffered_sonnet",
+        });
       }
       if (reply.usage && calls.get(callId) === call) {
         call.usage = addUsage(call.usage, reply.usage, reply.warm);
@@ -501,6 +847,7 @@ export function createFastConversation(deps: FastConversationDeps) {
             outcome: null,
             openedAt: wallClock(),
             sent: new Set(),
+            turnStreamCallbacks: null,
             running: null,
           };
           calls.set(call.callId, opened);
@@ -532,16 +879,28 @@ export function createFastConversation(deps: FastConversationDeps) {
      * One finished utterance for `callId`. Settles once the reply is handed to the speaker.
      * "handoff" means the thread gets the words as today: work, a failure or no such call.
      */
-    async converse(callId: string, transcript: string): Promise<FastConversationOutcome> {
+    async converse(
+      callId: string,
+      transcript: string,
+      streamCallbacks?: TagPrefixStreamCallbacks,
+    ): Promise<FastConversationOutcome> {
       const call = calls.get(callId);
       if (!call || !transcript.trim()) return "handoff";
       call.outcome = null;
+      call.turnStreamCallbacks = streamCallbacks ?? null;
       // The words were spoken to this call, even if the mic has moved on since.
       runtime.rebindMic(callId);
       const token = runtime.beginCapture();
       runtime.rebindMic(micCallId);
-      if (!token) return "handoff";
-      await runtime.finalizeCapture(token, transcript);
+      if (!token) {
+        call.turnStreamCallbacks = null;
+        return "handoff";
+      }
+      try {
+        await runtime.finalizeCapture(token, transcript);
+      } finally {
+        if (calls.get(callId) === call) call.turnStreamCallbacks = null;
+      }
       return calls.get(callId) === call ? (call.outcome ?? "failed") : "handoff";
     },
 

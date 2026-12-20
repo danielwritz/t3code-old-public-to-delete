@@ -2,7 +2,7 @@
 // composer (voiceOrbPlacement.ts), with a one-line caption. Clicking an orb mutes or unmutes that call; a muted orb
 // turns grey. Hover raises a small card (Mute, Hang up); the … button pins the full card.
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { part, plural, useGT } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -12,6 +12,7 @@ import {
   EyeIcon,
   EyeOffIcon,
   GripVerticalIcon,
+  KeyboardIcon,
   PauseIcon,
   PlayIcon,
   PlusIcon,
@@ -24,14 +25,12 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 
 import { useShownThreadRouteTarget } from "../../hooks/useShownThreadRouteTarget";
 import { everythingDraftTarget, useEverythingThread } from "~/components/chat/duetEverything";
-import { observeResize } from "~/lib/observeResize";
 import { resolveThreadOpenRoute } from "../../lib/sideChatPane";
 import { cn } from "~/lib/utils";
 import { readThreadShell, useThreadShell } from "../../state/entities";
@@ -87,157 +86,66 @@ import {
   threadOrbView,
   type VoiceOrbAppearance,
 } from "./voiceOrbModel";
-import { useVoiceOrbAnchor } from "./useVoiceOrbAnchor";
+import { useVoiceOrbLayout } from "./useVoiceOrbAnchor";
 import {
   ORB_SUBTITLE_ROOM_PX,
-  edgeClampedLeftAt,
-  fallbackOrbPlacement,
-  placeOrbs,
-  type OrbPlacement,
+  VOICE_DOCK_SLOTS,
+  computeMagneticSlotTargets,
+  computeSafeBounds,
+  edgeClampedLeftInBounds,
+  loadPersistedVoiceDockPlacement,
+  reclampFineOffsetOnResize,
+  resolveDefaultDockSlot,
+  resolveMagneticSnap,
+  savePersistedVoiceDockPlacement,
+  type MagneticSlotTarget,
+  type PersistedVoiceDockPlacement,
+  type VoiceDockOffset,
+  type VoiceDockSlot,
 } from "./voiceOrbPlacement";
+
+/** Window custom event emitted when hands-free mic capture pauses (e.g., while typing/dictating). */
+export const VOICE_MIC_PAUSED_EVENT = "t3:voice-mic-paused";
+export type VoiceMicPausedReason = "typing" | null;
 
 const HOVER_OPEN_MS = 220;
 const HOVER_GRACE_MS = 220;
-const SUBTITLE_WIDTH = "min(28rem, calc(100vw - 2rem))";
 /** Height of the full orb row (h-14 orbs plus padding); the small row is measured instead. */
 const ORB_ROW_PX = 60;
 /** Room kept right of the orb row for the controls, join and reset buttons. */
 const TRAILING_ROOM_PX = 100;
+const DEFAULT_CLUSTER_WIDTH_PX = 104;
 const CUE_SIDE_MIN_PX = 180;
 const CUE_MAX_WIDTH_PX = 352;
 const CUE_EDGE_PAD_PX = 8;
-const DESIGN_AREA_SELECTOR = "[data-design-area]";
 const BOTTOM_DOCK_WIDTH = "min(28rem, calc(100vw - 1.5rem))";
 
-interface DesignAreaLayout {
-  readonly open: boolean;
-  readonly footerTop: number | null;
-  readonly centerX: number | null;
-}
-
-const CLOSED_DESIGN_AREA: DesignAreaLayout = {
-  open: false,
-  footerTop: null,
-  centerX: null,
+const SLOT_HINT_LABELS: Readonly<Record<VoiceDockSlot, string>> = {
+  "composer-dock": "Composer",
+  "bottom-right-rail": "Bottom right",
+  "top-right-utility": "Top right",
+  "bottom-left-rail": "Bottom left",
 };
 
-function findDesignAreaFooterTop(area: HTMLElement, areaRect: DOMRect): number | null {
-  const explicit = area.querySelector<HTMLElement>("[data-design-area-footer], footer");
-  if (explicit) {
-    const rect = explicit.getBoundingClientRect();
-    if (rect.height > 0) return Math.round(rect.top);
-  }
-  // Real DesignArea renders its optional footer (Previous / Next / Submit answer / Dismiss)
-  // as the last non-fixed direct child (`shrink-0`, bottom-aligned inside `<section data-design-area>`).
-  for (let i = area.children.length - 1; i >= 0; i -= 1) {
-    const child = area.children[i];
-    if (!(child instanceof HTMLElement)) continue;
-    const style = getComputedStyle(child);
-    if (style.position === "fixed" || style.display === "none") continue;
-    const rect = child.getBoundingClientRect();
-    if (rect.height <= 0) continue;
-    const isFooterRow =
-      style.flexGrow === "0" &&
-      rect.top > areaRect.top + areaRect.height * 0.45 &&
-      rect.bottom >= areaRect.bottom - 48;
-    return isFooterRow ? Math.round(rect.top) : null;
-  }
-  return null;
-}
-
-function measureDesignAreaLayout(): DesignAreaLayout {
-  if (typeof document === "undefined") return CLOSED_DESIGN_AREA;
-  const area = document.querySelector<HTMLElement>(DESIGN_AREA_SELECTOR);
-  if (!area) return CLOSED_DESIGN_AREA;
-  const rect = area.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) {
-    return { open: true, footerTop: null, centerX: null };
-  }
-  return {
-    open: true,
-    footerTop: findDesignAreaFooterTop(area, rect),
-    centerX: Math.round((rect.left + rect.right) / 2),
-  };
-}
-
-function sameDesignAreaLayout(a: DesignAreaLayout, b: DesignAreaLayout): boolean {
-  return a.open === b.open && a.footerTop === b.footerTop && a.centerX === b.centerX;
-}
-
-let designAreaSnapshot: DesignAreaLayout = CLOSED_DESIGN_AREA;
-let designAreaSubscribers = 0;
-
-function rememberDesignArea(next: DesignAreaLayout): boolean {
-  if (sameDesignAreaLayout(designAreaSnapshot, next)) return false;
-  designAreaSnapshot = next;
-  return true;
-}
-
-function getDesignAreaSnapshot(): DesignAreaLayout {
-  if (designAreaSubscribers === 0) rememberDesignArea(measureDesignAreaLayout());
-  return designAreaSnapshot;
-}
-
-function subscribeDesignArea(onChange: () => void): () => void {
-  if (typeof document === "undefined" || !document.body) return () => {};
-  designAreaSubscribers += 1;
-  let frame = 0;
-  let watchedArea: HTMLElement | null = null;
-  let stopResize = () => {};
-  const areaChildren = new MutationObserver(schedule);
-
-  const watch = () => {
-    const area = document.querySelector<HTMLElement>(DESIGN_AREA_SELECTOR);
-    if (area === watchedArea) return;
-    watchedArea = area;
-    stopResize();
-    areaChildren.disconnect();
-    if (area) {
-      stopResize = observeResize([area], schedule);
-      areaChildren.observe(area, { childList: true });
-    } else {
-      stopResize = () => {};
-    }
-  };
-
-  const run = () => {
-    frame = 0;
-    watch();
-    if (rememberDesignArea(measureDesignAreaLayout())) onChange();
-  };
-
-  function schedule() {
-    if (frame === 0) frame = requestAnimationFrame(run);
-  }
-
-  const discovery = new MutationObserver(schedule);
-  discovery.observe(document.body, { childList: true, subtree: true });
-  window.addEventListener("resize", schedule);
-  run();
-
-  return () => {
-    designAreaSubscribers -= 1;
-    cancelAnimationFrame(frame);
-    stopResize();
-    areaChildren.disconnect();
-    discovery.disconnect();
-    window.removeEventListener("resize", schedule);
-  };
-}
-
-function getDisabledDesignAreaSnapshot(): DesignAreaLayout {
-  return CLOSED_DESIGN_AREA;
-}
-
-function subscribeDisabledDesignArea(): () => void {
-  return () => {};
-}
-
-function useDesignAreaLayout(enabled: boolean): DesignAreaLayout {
-  return useSyncExternalStore(
-    enabled ? subscribeDesignArea : subscribeDisabledDesignArea,
-    enabled ? getDesignAreaSnapshot : getDisabledDesignAreaSnapshot,
+function useMicPausedReason(explicit?: VoiceMicPausedReason): VoiceMicPausedReason {
+  const storeReason = useVoiceModeStore(
+    (s) => (s as { readonly micPausedReason?: VoiceMicPausedReason }).micPausedReason ?? null,
   );
+  const [eventReason, setEventReason] = useState<VoiceMicPausedReason>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to cross-module Wispr Flow / typing pause event on window
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPaused = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      setEventReason(detail === "typing" ? "typing" : null);
+    };
+    window.addEventListener(VOICE_MIC_PAUSED_EVENT, onPaused);
+    return () => window.removeEventListener(VOICE_MIC_PAUSED_EVENT, onPaused);
+  }, []);
+
+  if (explicit !== undefined) return explicit;
+  return storeReason ?? eventReason;
 }
 
 export type VoiceOrbCueSlot =
@@ -273,6 +181,8 @@ export function placeOrbCues(input: {
 
 export interface GlobalVoiceDockProps {
   readonly hidden?: boolean;
+  /** Optional pause reason override (e.g., `"typing"` when Wispr Flow / note editing pauses mic capture). */
+  readonly micPausedReason?: VoiceMicPausedReason;
   /** Optional overrides for deterministic browser tests (default: live bridge). */
   readonly screenSightControl?: (
     action: ScreenSightV2ControlAction,
@@ -286,6 +196,9 @@ export function GlobalVoiceDock(props: GlobalVoiceDockProps) {
       <VoiceModeRuntime {...(props.hidden !== undefined ? { paused: props.hidden } : {})} />
       {props.hidden ? null : (
         <VoiceOrbCluster
+          {...(props.micPausedReason !== undefined
+            ? { micPausedReason: props.micPausedReason }
+            : {})}
           {...(props.screenSightControl ? { screenSightControl: props.screenSightControl } : {})}
           {...(props.screenSightDebug ? { screenSightDebug: props.screenSightDebug } : {})}
         />
@@ -337,17 +250,22 @@ interface DragStart {
   readonly pointerId: number;
   readonly x: number;
   readonly y: number;
-  readonly origin: { readonly x: number; readonly y: number };
+  readonly origin: VoiceDockOffset;
   readonly rect: {
     readonly left: number;
     readonly top: number;
     readonly right: number;
     readonly bottom: number;
   };
+  readonly baseTarget: MagneticSlotTarget;
+  didDrag: boolean;
+  lastDx: number;
+  lastDy: number;
 }
 
 export function VoiceOrbCluster(
   props: {
+    readonly micPausedReason?: VoiceMicPausedReason;
     readonly screenSightControl?: (
       action: ScreenSightV2ControlAction,
     ) => Promise<ScreenSightV2ControlResponse | null>;
@@ -355,6 +273,7 @@ export function VoiceOrbCluster(
   } = {},
 ) {
   const gt = useGT();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { shownTarget } = useShownThreadRouteTarget();
   const shownThreadRef = shownTarget?.kind === "server" ? shownTarget.threadRef : null;
   const shownShell = useThreadShell(shownThreadRef);
@@ -378,37 +297,85 @@ export function VoiceOrbCluster(
     s.sessionOrder.map((key) => s.sessions[key]?.look?.seq ?? "").join(","),
   );
   const joinThread = useVoiceModeStore((s) => s.joinThread);
+  const micPausedReason = useMicPausedReason(props.micPausedReason);
 
   const [hoverKey, setHoverKey] = useState<string | null>(null);
   const [threadPin, setThreadPin] = useState<string | null>(null);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  /** Where the cluster was when a drag began; a dragged cluster stays there whatever the composer does. */
-  const [heldPlacement, setHeldPlacement] = useState<OrbPlacement | null>(null);
-  const [placement, setPlacement] = useState<"above" | "below">("above");
-  const [cueSlot, setCueSlot] = useState<VoiceOrbCueSlot>({ side: "above" });
-  const [sideRoom, setSideRoom] = useState<{
-    readonly leftRoomPx: number;
-    readonly rightRoomPx: number;
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth : 1280,
+    height: typeof window !== "undefined" ? window.innerHeight : 800,
+  }));
+  const [persistedPlacement, setPersistedPlacement] = useState<PersistedVoiceDockPlacement | null>(
+    () => loadPersistedVoiceDockPlacement(),
+  );
+  const [dragOffset, setDragOffset] = useState<VoiceDockOffset | null>(null);
+  /** Freezes the starting magnetic slot while a pointer drag is actively moving the bar. */
+  const [heldTarget, setHeldTarget] = useState<MagneticSlotTarget | null>(null);
+  const [dragPreview, setDragPreview] = useState<{
+    readonly nearestSlot: VoiceDockSlot;
+    readonly snapped: boolean;
   } | null>(null);
-  const [cardMaxPx, setCardMaxPx] = useState<number | null>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const dragStart = useRef<DragStart | null>(null);
   const clusterRef = useRef<HTMLDivElement>(null);
+  const [clusterWidth, setClusterWidth] = useState<number>(DEFAULT_CLUSTER_WIDTH_PX);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window resize listener and hover timer held while mounted; a resize could strand a dragged cluster off screen
+  const layout = useVoiceOrbLayout(sessionOrder.length > 0);
+  const { anchor, obstacles } = layout;
+
+  // Keep a ref to latest layout + persisted placement so resize re-clamps cleanly without wiping user slot.
+  const resizeContextRef = useRef({
+    anchor,
+    obstacles,
+    persistedPlacement,
+    clusterWidth,
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors latest layout into ref after commit so the resize listener reads fresh values without re-subscribing
+  useEffect(() => {
+    resizeContextRef.current = { anchor, obstacles, persistedPlacement, clusterWidth };
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks window resize to re-clamp persisted dock placement cleanly instead of wiping it
   useEffect(() => {
     let lastWidth = window.innerWidth;
     let lastHeight = window.innerHeight;
     const onResize = () => {
-      if (window.innerWidth === lastWidth && window.innerHeight === lastHeight) return;
-      lastWidth = window.innerWidth;
-      lastHeight = window.innerHeight;
-      setOffset({ x: 0, y: 0 });
-      setHeldPlacement(null);
-      setPlacement("above");
-      setCueSlot({ side: "above" });
-      setSideRoom(null);
-      setCardMaxPx(null);
+      const nextWidth = window.innerWidth;
+      const nextHeight = window.innerHeight;
+      if (nextWidth === lastWidth && nextHeight === lastHeight) return;
+      lastWidth = nextWidth;
+      lastHeight = nextHeight;
+      const nextViewport = { width: nextWidth, height: nextHeight };
+      setViewportSize(nextViewport);
+
+      const ctx = resizeContextRef.current;
+      if (ctx.persistedPlacement) {
+        const targets = computeMagneticSlotTargets({
+          viewport: nextViewport,
+          anchor: ctx.anchor,
+          obstacles: ctx.obstacles,
+          rowHeight: ORB_ROW_PX,
+          clusterHalfWidthPx: Math.round(ctx.clusterWidth / 2),
+          trailingRoomPx: TRAILING_ROOM_PX,
+        });
+        const clamped = reclampFineOffsetOnResize({
+          target: targets[ctx.persistedPlacement.slot],
+          fineOffset: ctx.persistedPlacement.fineOffset,
+          viewport: nextViewport,
+          clusterWidthPx: ctx.clusterWidth,
+          rowHeight: ORB_ROW_PX,
+          trailingRoomPx: TRAILING_ROOM_PX,
+        });
+        const updated: PersistedVoiceDockPlacement = {
+          slot: ctx.persistedPlacement.slot,
+          fineOffset: clamped,
+        };
+        setPersistedPlacement(updated);
+        savePersistedVoiceDockPlacement(updated);
+      }
+      if (!dragStart.current) {
+        setHeldTarget(null);
+      }
     };
     window.addEventListener("resize", onResize);
     return () => {
@@ -417,30 +384,63 @@ export function VoiceOrbCluster(
     };
   }, []);
 
-  const anchor = useVoiceOrbAnchor(sessionOrder.length > 0);
-  const designArea = useDesignAreaLayout(sessionOrder.length > 0);
   const hasActiveCues = useVoiceModeStore(
     (s) =>
       (s.screenSightV2 !== null && s.screenSightV2.state !== "off") ||
       s.screenSightCapture !== null ||
       s.helperActionCues.length > 0,
   );
+  const anyStatusRowVisible = hasActiveCues || micPausedReason === "typing";
   const recorded = useRecordedCall();
 
   if (sessionOrder.length === 0) return null;
 
-  const autoPlacement =
-    anchor === null
-      ? fallbackOrbPlacement({ width: window.innerWidth, height: window.innerHeight })
-      : placeOrbs({ anchor, viewportHeight: window.innerHeight, rowHeight: ORB_ROW_PX });
-  const spot = heldPlacement ?? autoPlacement;
+  const liveViewport = {
+    width: window.innerWidth || viewportSize.width,
+    height: window.innerHeight || viewportSize.height,
+  };
+  const designAreaOpen = obstacles.designArea !== null;
+  const designAreaCenterX = obstacles.designArea
+    ? Math.round((obstacles.designArea.left + obstacles.designArea.right) / 2)
+    : null;
+  const safeBounds = computeSafeBounds({ viewport: liveViewport, obstacles });
+  const defaultSlot = resolveDefaultDockSlot({
+    pathname,
+    designAreaOpen,
+    hasComposerAnchor: anchor !== null,
+  });
+  const slotTargets = computeMagneticSlotTargets({
+    viewport: liveViewport,
+    anchor,
+    obstacles,
+    rowHeight: ORB_ROW_PX,
+    clusterHalfWidthPx: Math.round(clusterWidth / 2),
+    trailingRoomPx: TRAILING_ROOM_PX,
+  });
+
+  const activeSlot: VoiceDockSlot = persistedPlacement?.slot ?? defaultSlot;
+  const baseTarget = heldTarget ?? slotTargets[activeSlot];
+  const spot = baseTarget.placement;
   const compact = spot.mode === "compact";
+  const fineOffset: VoiceDockOffset =
+    dragOffset ??
+    (persistedPlacement
+      ? reclampFineOffsetOnResize({
+          target: baseTarget,
+          fineOffset: persistedPlacement.fineOffset,
+          viewport: liveViewport,
+          clusterWidthPx: clusterWidth,
+          rowHeight: ORB_ROW_PX,
+          trailingRoomPx: TRAILING_ROOM_PX,
+        })
+      : { x: 0, y: 0 });
+
   const spotLeft = spot.mode === "above" ? spot.centerX : spot.left;
   // The full row is centred on its `left` by a -50% translate; the small row starts there.
-  const visualLeft = `${spotLeft + offset.x}px${spot.mode === "above" ? " - 50%" : ""}`;
+  const visualLeft = `${spotLeft + fineOffset.x}px${spot.mode === "above" ? " - 50%" : ""}`;
   // The small row's caption shrinks to what is left of the window, so the controls stay on screen.
   const compactMaxWidth = compact
-    ? `calc(100vw - ${spotLeft + offset.x + CAPTION_EDGE_PX}px)`
+    ? `calc(100vw - ${spotLeft + fineOffset.x + CAPTION_EDGE_PX}px)`
     : null;
 
   const appearances = assignThreadOrbAppearance(
@@ -509,115 +509,231 @@ export function VoiceOrbCluster(
 
   const onGripDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0 || !clusterRef.current) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    if (heldPlacement === null) setHeldPlacement(autoPlacement);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic PointerEvents in browser tests may not have an active pointer id.
+    }
     const rect = clusterRef.current.getBoundingClientRect();
+    setClusterWidth(Math.max(64, Math.round(rect.width)));
+    const currentTarget = slotTargets[activeSlot];
+    setHeldTarget(currentTarget);
+    setDragOffset(fineOffset);
     dragStart.current = {
       pointerId: event.pointerId,
       x: event.clientX,
       y: event.clientY,
-      origin: offset,
+      origin: fineOffset,
       rect: {
         left: rect.left,
         top: rect.top,
         right: rect.right + TRAILING_ROOM_PX,
         bottom: rect.bottom + ORB_SUBTITLE_ROOM_PX,
       },
+      baseTarget: currentTarget,
+      didDrag: false,
+      lastDx: 0,
+      lastDy: 0,
     };
   };
   const onGripMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
     const start = dragStart.current;
     if (!start || start.pointerId !== event.pointerId) return;
+    const rawDx = event.clientX - start.x;
+    const rawDy = event.clientY - start.y;
+    if (!start.didDrag && Math.hypot(rawDx, rawDy) >= 3) {
+      start.didDrag = true;
+    }
     const viewport = { width: window.innerWidth, height: window.innerHeight };
     const { dx, dy } = clampDragDelta({
       rect: start.rect,
-      dx: event.clientX - start.x,
-      dy: event.clientY - start.y,
+      dx: rawDx,
+      dy: rawDy,
       viewport,
     });
-    const top = start.rect.top + dy;
-    const bottom = start.rect.bottom + dy;
-    const below = top < viewport.height * 0.45;
-    const nextPlacement = below ? "below" : "above";
-    const leftRoomPx = start.rect.left + dx - CUE_EDGE_PAD_PX;
-    const rightRoomPx = viewport.width - (start.rect.right + dx) - CUE_EDGE_PAD_PX;
-    setOffset({ x: start.origin.x + dx, y: start.origin.y + dy });
-    setPlacement(nextPlacement);
-    setSideRoom({ leftRoomPx, rightRoomPx });
-    setCueSlot(
-      placeOrbCues({
-        placement: nextPlacement,
-        leftRoomPx,
-        rightRoomPx,
-      }),
-    );
-    setCardMaxPx(Math.max(160, Math.round(below ? viewport.height - bottom - 16 : top - 16)));
-  };
-  const onGripUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (dragStart.current?.pointerId !== event.pointerId) return;
-    dragStart.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    start.lastDx = dx;
+    start.lastDy = dy;
+    const nextOffset = { x: start.origin.x + dx, y: start.origin.y + dy };
+    setDragOffset(nextOffset);
+    if (start.didDrag) {
+      const clusterW = start.rect.right - TRAILING_ROOM_PX - start.rect.left;
+      const clusterH = start.rect.bottom - ORB_SUBTITLE_ROOM_PX - start.rect.top;
+      const dropCenterX = start.rect.left + dx + clusterW / 2;
+      const dropCenterY = start.rect.top + dy + clusterH / 2;
+      const snap = resolveMagneticSnap({
+        dropCenterX,
+        dropCenterY,
+        targets: slotTargets,
+        obstacles,
+      });
+      setDragPreview({ nearestSlot: snap.slot, snapped: snap.snapped });
     }
   };
-  const goHome = () => {
-    setOffset({ x: 0, y: 0 });
-    setHeldPlacement(null);
-    setPlacement("above");
-    setCueSlot({ side: "above" });
-    setSideRoom(null);
-    setCardMaxPx(null);
+  const onGripUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = dragStart.current;
+    if (!start || start.pointerId !== event.pointerId) return;
+    dragStart.current = null;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore synthetic pointer release errors.
+    }
+    if (start.didDrag) {
+      const clusterW = start.rect.right - TRAILING_ROOM_PX - start.rect.left;
+      const clusterH = start.rect.bottom - ORB_SUBTITLE_ROOM_PX - start.rect.top;
+      const dropCenterX = start.rect.left + start.lastDx + clusterW / 2;
+      const dropCenterY = start.rect.top + start.lastDy + clusterH / 2;
+      const snap = resolveMagneticSnap({
+        dropCenterX,
+        dropCenterY,
+        targets: slotTargets,
+        obstacles,
+      });
+      const nextPersisted: PersistedVoiceDockPlacement = {
+        slot: snap.slot,
+        fineOffset: snap.fineOffset,
+      };
+      setPersistedPlacement(nextPersisted);
+      savePersistedVoiceDockPlacement(nextPersisted);
+    }
+    setDragOffset(null);
+    setDragPreview(null);
+    setHeldTarget(null);
   };
-  const moved = offset.x !== 0 || offset.y !== 0;
-  // Keeps a card that opens above the orbs on screen when they sit high over a tall question box.
-  const autoCardMaxPx = Math.max(160, window.innerHeight - spot.bottom - ORB_ROW_PX - 16);
+  const goHome = () => {
+    setPersistedPlacement(null);
+    savePersistedVoiceDockPlacement(null);
+    setDragOffset(null);
+    setDragPreview(null);
+    setHeldTarget(null);
+  };
+
+  const homeTarget = slotTargets[defaultSlot];
+  const moved =
+    persistedPlacement !== null ||
+    (dragOffset !== null && (dragOffset.x !== 0 || dragOffset.y !== 0));
+  const reportedOffsetX = moved
+    ? Math.round(baseTarget.centerX + fineOffset.x - homeTarget.centerX)
+    : 0;
+  const reportedOffsetY = moved
+    ? Math.round(baseTarget.centerY + fineOffset.y - homeTarget.centerY)
+    : 0;
+
+  const estimatedClusterW = clusterWidth;
   const estimatedRowPx = compact ? 40 : ORB_ROW_PX;
-  const orbTopPx = window.innerHeight - spot.bottom - estimatedRowPx + offset.y;
+  const actualLeftPx =
+    (spot.mode === "above" ? spot.centerX - estimatedClusterW / 2 : spot.left) + fineOffset.x;
+  const actualRightPx = actualLeftPx + estimatedClusterW + TRAILING_ROOM_PX;
+  const orbTopPx = liveViewport.height - spot.bottom - estimatedRowPx + fineOffset.y;
+  const orbBottomPx = orbTopPx + estimatedRowPx + ORB_SUBTITLE_ROOM_PX;
+
   const effectivePlacement: "above" | "below" =
-    placement === "below" || (designArea.open && orbTopPx < window.innerHeight * 0.45)
-      ? "below"
-      : "above";
+    orbTopPx < liveViewport.height * 0.45 ? "below" : "above";
+  const leftRoomPx = actualLeftPx - Math.max(CUE_EDGE_PAD_PX, safeBounds.left);
+  const rightRoomPx =
+    Math.min(liveViewport.width - CUE_EDGE_PAD_PX, safeBounds.right) - actualRightPx;
+  const cueSlot = placeOrbCues({
+    placement: effectivePlacement,
+    leftRoomPx,
+    rightRoomPx,
+  });
+  const cardMaxPx = Math.max(
+    160,
+    Math.round(
+      effectivePlacement === "below" ? liveViewport.height - orbBottomPx - 16 : orbTopPx - 16,
+    ),
+  );
   const occupiedCueSide =
-    hasActiveCues && (cueSlot.side === "left" || cueSlot.side === "right") ? cueSlot.side : null;
+    anyStatusRowVisible && (cueSlot.side === "left" || cueSlot.side === "right")
+      ? cueSlot.side
+      : null;
   const bottomDockPx = computeBottomDockBottomPx({
-    viewportHeight: window.innerHeight,
-    designAreaOpen: designArea.open,
-    designAreaFooterTop: designArea.footerTop,
+    viewportHeight: liveViewport.height,
+    designAreaOpen,
+    designAreaFooterTop: obstacles.designAreaFooterTop,
     composerStackTop: anchor?.stackTop ?? null,
   });
+  const safeRightInsetPx = Math.max(8, liveViewport.width - safeBounds.right);
+  const unobstructedWidthPx = Math.max(180, safeBounds.right - safeBounds.left);
+  const captionBoundsRightPx =
+    designAreaOpen && obstacles.designArea
+      ? Math.min(liveViewport.width - 8, obstacles.designArea.right - 8)
+      : safeBounds.right;
   const captionSlot = placeVoiceCaption({
     compact,
     placement: effectivePlacement,
-    designAreaOpen: designArea.open,
-    leftRoomPx: sideRoom?.leftRoomPx ?? 0,
-    rightRoomPx: sideRoom?.rightRoomPx ?? 0,
+    designAreaOpen,
+    leftRoomPx,
+    rightRoomPx,
     occupiedSide: occupiedCueSide,
-    viewportWidth: window.innerWidth,
+    viewportWidth: liveViewport.width,
     bottomPx: bottomDockPx,
-    centerX: designArea.open ? designArea.centerX : null,
+    centerX: designAreaOpen ? designAreaCenterX : null,
+    boundsLeftPx:
+      designAreaOpen && obstacles.designArea
+        ? Math.max(8, obstacles.designArea.left + 8)
+        : safeBounds.left,
+    boundsRightPx: captionBoundsRightPx,
   });
 
   return (
     <>
+      {dragPreview !== null ? (
+        <div aria-hidden className="pointer-events-none fixed inset-0 z-105">
+          {VOICE_DOCK_SLOTS.map((slot) => {
+            const target = slotTargets[slot];
+            const isNearest = dragPreview.nearestSlot === slot;
+            const isSnapped = isNearest && dragPreview.snapped;
+            return (
+              <div
+                key={slot}
+                data-voice-dock-dropzone={slot}
+                data-voice-dock-dropzone-active={isSnapped ? "true" : undefined}
+                style={{
+                  left: `${target.centerX}px`,
+                  top: `${target.centerY}px`,
+                }}
+                className={cn(
+                  "fixed flex h-12 min-w-28 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-dashed px-3 text-2xs font-medium transition-all duration-150",
+                  isSnapped
+                    ? "scale-105 border-primary bg-primary/14 text-primary shadow-sm"
+                    : isNearest
+                      ? "border-border bg-background/70 text-foreground/80"
+                      : "border-border/60 bg-background/45 text-muted-foreground/70",
+                )}
+              >
+                {SLOT_HINT_LABELS[slot]}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
       <div
         ref={clusterRef}
         role="group"
         aria-label={gt`Voice orbs`}
         data-voice-orbs
-        data-voice-orbs-offset={`${Math.round(offset.x)},${Math.round(offset.y)}`}
+        data-voice-orbs-slot={activeSlot}
+        data-voice-orbs-offset={`${reportedOffsetX},${reportedOffsetY}`}
+        data-voice-orbs-fine-offset={`${Math.round(fineOffset.x)},${Math.round(fineOffset.y)}`}
         data-voice-orbs-placement={spot.mode}
-        data-voice-orbs-held={heldPlacement === null ? undefined : "true"}
+        data-voice-orbs-held={
+          persistedPlacement === null && dragOffset === null ? undefined : "true"
+        }
         style={{
           bottom: `${spot.bottom}px`,
           left: `${spotLeft}px`,
-          transform: `translate(${offset.x}px, ${offset.y}px)`,
+          transform: `translate(${fineOffset.x}px, ${fineOffset.y}px)`,
           ...(compactMaxWidth ? { maxWidth: compactMaxWidth } : {}),
         }}
         className={cn(
           "group/orbs fixed z-110 [-webkit-app-region:no-drag]",
           spot.mode === "above" && "-translate-x-1/2",
           compact && "flex items-center",
-          // Glides when the composer stack changes height; a drag moves `transform`, so it follows the pointer.
+          // Glides when the composer stack or snapped slot changes; a drag moves `transform`, so it follows the pointer.
           "transition-[left,bottom] duration-200 ease-out motion-reduce:transition-none",
         )}
       >
@@ -626,9 +742,13 @@ export function VoiceOrbCluster(
             key={shownKey}
             orbKey={shownKey}
             label={gt`Voice card`}
-            placement={placement}
-            left={edgeClampedLeftAt(miniCard ? ORB_MINI_CARD_WIDTH : ORB_CARD_WIDTH, visualLeft)}
-            maxHeightPx={cardMaxPx ?? (heldPlacement === null ? autoCardMaxPx : null)}
+            placement={effectivePlacement}
+            left={edgeClampedLeftInBounds(
+              miniCard ? ORB_MINI_CARD_WIDTH : ORB_CARD_WIDTH,
+              visualLeft,
+              { leftPx: safeBounds.left, rightInsetPx: safeRightInsetPx },
+            )}
+            maxHeightPx={cardMaxPx}
             mini={miniCard}
             onPointerEnter={() => clearTimeout(hoverTimer.current)}
             onPointerLeave={hoverOut}
@@ -663,6 +783,11 @@ export function VoiceOrbCluster(
         <VoiceOrbCueStack
           compact={compact}
           slot={cueSlot}
+          micPausedReason={micPausedReason}
+          visualLeft={visualLeft}
+          safeLeftPx={safeBounds.left}
+          safeRightInsetPx={safeRightInsetPx}
+          unobstructedWidthPx={unobstructedWidthPx}
           {...(props.screenSightControl ? { screenSightControl: props.screenSightControl } : {})}
         />
 
@@ -762,7 +887,14 @@ export function VoiceOrbCluster(
           <VoiceSubtitle
             slot={captionSlot}
             {...(captionSlot.mode === "below-orb"
-              ? { left: edgeClampedLeftAt(SUBTITLE_WIDTH, visualLeft) }
+              ? {
+                  left: edgeClampedLeftInBounds(
+                    `min(28rem, ${unobstructedWidthPx}px)`,
+                    visualLeft,
+                    { leftPx: safeBounds.left, rightInsetPx: safeRightInsetPx },
+                  ),
+                  maxWidthPx: unobstructedWidthPx,
+                }
               : {})}
             appearances={appearances}
           />
@@ -776,14 +908,18 @@ export function VoiceOrbCluster(
 }
 
 /**
- * Shared short-lived confirmation and quiet Sight state area near the voice orbs: houses the
- * minimal Screen Sight sign (zero FPS or telemetry numbers), the Screen captured pill, and
- * Call Helper's confirmed start/send cues in one stack so they never overlap each other or
- * header/composer controls.
+ * Unified compact status row near the voice orbs: combines `Paused · Typing`, minimal Screen Sight
+ * status (zero FPS or telemetry numbers), the Screen captured chip, and Call Helper's confirmed
+ * action cues onto one sleek horizontal row inside unobstructed pane bounds.
  */
 function VoiceOrbCueStack(props: {
   readonly compact: boolean;
   readonly slot: VoiceOrbCueSlot;
+  readonly micPausedReason: VoiceMicPausedReason;
+  readonly visualLeft: string;
+  readonly safeLeftPx: number;
+  readonly safeRightInsetPx: number;
+  readonly unobstructedWidthPx: number;
   readonly screenSightControl?: (
     action: ScreenSightV2ControlAction,
   ) => Promise<ScreenSightV2ControlResponse | null>;
@@ -796,7 +932,8 @@ function VoiceOrbCueStack(props: {
   const clearHelperActionCue = useVoiceModeStore((s) => s.clearHelperActionCue);
   const sendSightControl = props.screenSightControl ?? controlScreenSight;
   const activeSight = sightV2 && sightV2.state !== "off" ? sightV2 : null;
-  if (!activeSight && !capture && helperCues.length === 0) return null;
+  const typingPaused = props.micPausedReason === "typing";
+  if (!typingPaused && !activeSight && !capture && helperCues.length === 0) return null;
 
   const sightLabel =
     activeSight?.state === "burst"
@@ -826,6 +963,8 @@ function VoiceOrbCueStack(props: {
       : gt`Screen captured`;
 
   const side = props.slot.side;
+  const rowMaxWidthPx = Math.min(672, Math.max(180, props.unobstructedWidthPx));
+  const rowWidthCss = `min(${rowMaxWidthPx}px, calc(100vw - 1.5rem))`;
   const stackStyle =
     props.slot.side === "left"
       ? { maxWidth: `${props.slot.maxWidthPx}px` }
@@ -834,7 +973,15 @@ function VoiceOrbCueStack(props: {
             left: `calc(100% + ${TRAILING_ROOM_PX}px)`,
             maxWidth: `${props.slot.maxWidthPx}px`,
           }
-        : undefined;
+        : props.compact
+          ? { maxWidth: `${rowMaxWidthPx}px` }
+          : {
+              left: edgeClampedLeftInBounds(rowWidthCss, props.visualLeft, {
+                leftPx: props.safeLeftPx,
+                rightInsetPx: props.safeRightInsetPx,
+              }),
+              width: rowWidthCss,
+            };
 
   return (
     <div
@@ -842,22 +989,34 @@ function VoiceOrbCueStack(props: {
       aria-live="polite"
       aria-atomic="false"
       data-voice-orb-cues
+      data-voice-unified-status-row
       data-voice-orb-cues-side={side}
       style={stackStyle}
       className={cn(
-        "pointer-events-none absolute z-0 flex flex-col gap-1",
-        side === "above" && "bottom-full mb-1.5 max-w-[min(22rem,calc(100vw-1.5rem))]",
-        side === "below" && "top-full mt-10 max-w-[min(22rem,calc(100vw-1.5rem))]",
-        side === "left" && "top-1 right-full mr-2 items-end",
-        side === "right" && "top-1 items-start",
+        "pointer-events-none absolute z-0 flex flex-nowrap items-center gap-1 max-sm:flex-wrap",
+        side === "above" && "bottom-full mb-1.5",
+        side === "below" && "top-full mt-10",
+        side === "left" && "top-1 right-full mr-2 justify-end",
+        side === "right" && "top-1 justify-start",
         (side === "above" || side === "below") &&
-          (props.compact ? "left-0 items-start" : "left-1/2 -translate-x-1/2 items-center"),
+          (props.compact ? "left-0 justify-start" : "justify-center"),
       )}
     >
+      {typingPaused ? (
+        <div
+          data-voice-mic-paused="typing"
+          className="pointer-events-none flex shrink-0 items-center overflow-hidden rounded-md bg-popover/95 shadow-sm ring-1 ring-border backdrop-blur-md"
+        >
+          <Badge variant="secondary" size="control" className="max-w-full">
+            <KeyboardIcon aria-hidden />
+            <span className="truncate">{gt`Paused · Typing`}</span>
+          </Badge>
+        </div>
+      ) : null}
       {activeSight ? (
         <div
           data-screen-sight-sign={activeSight.state}
-          className="pointer-events-auto flex max-w-full items-center gap-0.5 overflow-hidden rounded-md bg-popover/95 pr-1 shadow-sm ring-1 ring-border backdrop-blur-md"
+          className="pointer-events-auto flex shrink-0 items-center gap-0.5 overflow-hidden rounded-md bg-popover/95 pr-1 shadow-sm ring-1 ring-border backdrop-blur-md"
         >
           <Badge variant={sightVariant} size="control" className="max-w-full">
             {activeSight.state === "paused_private" ? (
@@ -905,7 +1064,7 @@ function VoiceOrbCueStack(props: {
         <div
           key={`capture-${capture.id}`}
           data-screen-sight-captured={String(count)}
-          className="pointer-events-none flex max-w-full items-center overflow-hidden rounded-md bg-popover/95 shadow-sm ring-1 ring-border backdrop-blur-md"
+          className="pointer-events-none flex min-w-0 shrink-0 items-center overflow-hidden rounded-md bg-popover/95 shadow-sm ring-1 ring-border backdrop-blur-md"
         >
           <Badge variant="success" size="control" className="max-w-full">
             <CameraIcon aria-hidden />
@@ -942,7 +1101,7 @@ function VoiceOrbCueStack(props: {
             data-voice-helper-cue={cue.kind}
             data-voice-helper-cue-fading={cue.fading ? "true" : undefined}
             className={cn(
-              "flex max-w-full items-center overflow-hidden rounded-md bg-popover/95 shadow-sm ring-1 ring-border backdrop-blur-md",
+              "flex min-w-0 shrink items-center overflow-hidden rounded-md bg-popover/95 shadow-sm ring-1 ring-border backdrop-blur-md",
               "animate-step-in transition-opacity duration-300 ease-out motion-reduce:animate-none",
               cue.fading ? "pointer-events-none opacity-0" : "opacity-100",
               ref && !cue.fading ? "pointer-events-auto" : "pointer-events-none",
@@ -1273,6 +1432,7 @@ function RollingLiveText(props: { readonly text: string; readonly tentative?: st
 /** The single-line caption pill: rolling speech, spoken reply, or quiet status. */
 function VoiceSubtitle(props: {
   readonly left?: string;
+  readonly maxWidthPx?: number;
   readonly slot: VoiceCaptionSlot;
   readonly appearances: Readonly<Record<string, VoiceOrbAppearance>>;
 }) {
@@ -1298,9 +1458,26 @@ function VoiceSubtitle(props: {
     );
   }
   const rolling = subtitle.kind === "live";
+  const bottomDockBounds =
+    props.slot.mode === "bottom-dock" &&
+    props.slot.boundsLeftPx !== undefined &&
+    props.slot.boundsRightPx !== undefined
+      ? {
+          left: Math.max(8, Math.round(props.slot.boundsLeftPx)),
+          right: Math.max(168, Math.round(props.slot.boundsRightPx)),
+        }
+      : null;
+  const bottomDockWidthCss = bottomDockBounds
+    ? `min(28rem, ${Math.max(160, bottomDockBounds.right - bottomDockBounds.left)}px)`
+    : BOTTOM_DOCK_WIDTH;
   const slotStyle =
     props.slot.mode === "below-orb"
-      ? { left: props.left }
+      ? {
+          left: props.left,
+          ...(props.maxWidthPx !== undefined
+            ? { width: `min(28rem, ${Math.max(160, props.maxWidthPx)}px)` }
+            : {}),
+        }
       : props.slot.mode === "side-right"
         ? {
             left: `calc(100% + ${TRAILING_ROOM_PX}px)`,
@@ -1311,11 +1488,18 @@ function VoiceSubtitle(props: {
           : props.slot.mode === "bottom-dock"
             ? {
                 bottom: `calc(${props.slot.bottomPx}px + env(safe-area-inset-bottom, 0px))`,
+                width: bottomDockWidthCss,
                 ...(props.slot.centerX != null
                   ? {
-                      left: `clamp(calc(${BOTTOM_DOCK_WIDTH} / 2 + 0.75rem), ${props.slot.centerX}px, calc(100vw - ${BOTTOM_DOCK_WIDTH} / 2 - 0.75rem))`,
+                      left: bottomDockBounds
+                        ? `clamp(calc(${bottomDockWidthCss} / 2 + ${bottomDockBounds.left}px), ${props.slot.centerX}px, calc(${bottomDockBounds.right}px - ${bottomDockWidthCss} / 2))`
+                        : `clamp(calc(${BOTTOM_DOCK_WIDTH} / 2 + 0.75rem), ${props.slot.centerX}px, calc(100vw - ${BOTTOM_DOCK_WIDTH} / 2 - 0.75rem))`,
                     }
-                  : {}),
+                  : bottomDockBounds
+                    ? {
+                        left: `${Math.round((bottomDockBounds.left + bottomDockBounds.right) / 2)}px`,
+                      }
+                    : {}),
               }
             : undefined;
   return (

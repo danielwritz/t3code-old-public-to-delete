@@ -35,6 +35,7 @@ import { Button } from "../ui/button";
 import {
   AssistantDebuggerActivationsTab,
   AssistantDebuggerActivationsToolbar,
+  type ReadoutGateFilter,
 } from "./AssistantDebuggerActivationsTab";
 import { AssistantDebuggerScreenSightTab } from "./AssistantDebuggerScreenSightTab";
 import { AssistantDebuggerWaterfallTab } from "./AssistantDebuggerWaterfallTab";
@@ -82,6 +83,7 @@ export function AssistantDebuggerPanel(props: AssistantDebuggerPanelProps) {
   const idBase = useId();
 
   const [tab, setTab] = useState<DebuggerTab>("activations");
+  const [readoutFilter, setReadoutFilter] = useState<ReadoutGateFilter>("all");
   const [snapshot, setSnapshot] = useState<ScreenSightV2DebugResponse | null>(null);
   const [status, setStatus] = useState<"loading" | "online" | "offline">("loading");
   const [busyAction, setBusyAction] = useState<ScreenSightV2ControlAction | null>(null);
@@ -91,7 +93,7 @@ export function AssistantDebuggerPanel(props: AssistantDebuggerPanelProps) {
   const scrollRef = useRef<HTMLElement | null>(null);
 
   const pollOnce = useStableCallback(async () => {
-    if (pollingRef.current) return;
+    if (pollingRef.current || !mountedRef.current) return;
     pollingRef.current = true;
     try {
       const next = await fetchDebug();
@@ -112,18 +114,25 @@ export function AssistantDebuggerPanel(props: AssistantDebuggerPanelProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls /api/screen-sight/v2/debug strictly while the debugger panel is mounted
   useEffect(() => {
     mountedRef.current = true;
+    let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
+      if (cancelled) return;
       await pollOnce();
-      if (!mountedRef.current) return;
+      if (cancelled || !mountedRef.current) return;
       timer = setTimeout(() => {
+        timer = undefined;
         void tick();
       }, pollIntervalMs);
     };
     void tick();
     return () => {
+      cancelled = true;
       mountedRef.current = false;
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
     };
   }, [pollIntervalMs, pollOnce]);
 
@@ -271,7 +280,12 @@ export function AssistantDebuggerPanel(props: AssistantDebuggerPanelProps) {
           </button>
         ))}
       </div>
-      {tab === "activations" ? <AssistantDebuggerActivationsToolbar /> : null}
+      {tab === "activations" ? (
+        <AssistantDebuggerActivationsToolbar
+          readoutFilter={readoutFilter}
+          onReadoutFilterChange={setReadoutFilter}
+        />
+      ) : null}
     </>
   );
 
@@ -284,7 +298,10 @@ export function AssistantDebuggerPanel(props: AssistantDebuggerPanelProps) {
         aria-labelledby={`${idBase}-tab-activations`}
         hidden={tab !== "activations"}
       >
-        <AssistantDebuggerActivationsTab />
+        <AssistantDebuggerActivationsTab
+          readoutFilter={readoutFilter}
+          onResetReadoutFilter={() => setReadoutFilter("all")}
+        />
       </div>
       <div
         role="tabpanel"

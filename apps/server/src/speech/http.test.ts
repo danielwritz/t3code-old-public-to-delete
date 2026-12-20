@@ -36,6 +36,8 @@ import type * as NetAddress from "effect/net/NetAddress";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { ClaudeVoiceSession } from "../textGeneration/ClaudeVoiceSession.ts";
 import * as SpeechService from "./SpeechService.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
@@ -48,7 +50,14 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import { speechHttpApiLayer } from "./http.ts";
+import { speechHttpApiLayer, voiceConverseStreamRouteLayer } from "./http.ts";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  TextGenerationError,
+  VOICE_CONVERSE_STREAM_PATH,
+} from "@t3tools/contracts";
 import * as MathSpeech from "./MathSpeech.ts";
 import * as OpenRouterSignIn from "./OpenRouterSignIn.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -626,4 +635,232 @@ effectIt.effect.each([
       reason,
     });
   }),
+);
+
+const makeStreamAuth = (mode: "ok" | "missing-scope" | "unauthorized") =>
+  Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+    authenticateHttpRequest: () =>
+      mode === "unauthorized"
+        ? Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError({}))
+        : Effect.succeed({
+            sessionId: decodeSessionId("voice-stream-test"),
+            subject: "test",
+            method: "bearer-access-token" as const,
+            scopes: mode === "ok" ? [AuthOrchestrationOperateScope] : [AuthSettingsWriteScope],
+          }),
+  } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
+
+effectIt.effect(
+  "streams SSE delta and done frames on POST /api/voice/converse/stream, shares warm sessions, and enforces auth/validation",
+  () =>
+    Effect.gen(function* () {
+      const fakeTextGen = Layer.succeed(
+        TextGeneration.TextGeneration,
+        TextGeneration.TextGeneration.of({
+          ...TextGenerationOperations.fromRunner("Test", (req) =>
+            Effect.fail(new TextGenerationError({ operation: req.operation, detail: "unused" })),
+          ),
+          openVoiceSession: () =>
+            Effect.succeed(
+              new ClaudeVoiceSession(
+                () => Effect.succeed({ text: "Rain Chart ready.", usage: undefined }),
+                undefined,
+                {
+                  replyStream: (_message, onDelta) =>
+                    Effect.gen(function* () {
+                      yield* onDelta('{open "Porch Lamp"} ');
+                      yield* onDelta("Opening Porch Lamp.");
+                      return { text: '{open "Porch Lamp"} Opening Porch Lamp.', usage: undefined };
+                    }),
+                },
+              ),
+            ),
+        }),
+      );
+      const claudeProviders = Layer.effect(
+        ProviderRegistry.ProviderRegistry,
+        Effect.gen(function* () {
+          const empty = yield* ProviderRegistry.ProviderRegistry;
+          return {
+            ...empty,
+            getProviders: Effect.succeed([
+              {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                driver: ProviderDriverKind.make("claudeAgent"),
+                enabled: true,
+                installed: true,
+                version: null,
+                status: "ready" as const,
+                auth: { status: "authenticated" as const },
+                checkedAt: "2026-07-27T00:00:00.000Z",
+                availability: "available" as const,
+                models: [],
+                slashCommands: [],
+                skills: [],
+              },
+            ]),
+          };
+        }),
+      ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+
+      const buildMergedRoutes = (authMode: "ok" | "missing-scope" | "unauthorized") => {
+        const cloudLayer = makeCloudSpeech();
+        const deps = Layer.mergeAll(
+          claudeProviders,
+          serverSettingsLayer,
+          MathSpeech.layer,
+          ServerEnvironment.layer.pipe(
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(serverSettingsLayer),
+            Layer.provide(serverConfigLayer),
+            Layer.provide(nodeLayer),
+          ),
+          fakeTextGen,
+          OpenRouterSignIn.layer.pipe(
+            Layer.provide(cloudLayer),
+            Layer.provide(FetchHttpClient.layer),
+            Layer.provide(NodeCrypto.layer),
+          ),
+          cloudLayer,
+          makeLocalSpeechSynthesis(),
+          makeSpeechSynthesisStreams(),
+          makeSpeechService(),
+          principal(AuthOrchestrationOperateScope),
+          makeStreamAuth(authMode),
+        );
+        return Layer.mergeAll(
+          HttpApiBuilder.layer(HttpApi.make("environment").add(EnvironmentVoiceHttpApi)).pipe(
+            Layer.provide(speechHttpApiLayer),
+          ),
+          voiceConverseStreamRouteLayer,
+        ).pipe(
+          Layer.provide(deps),
+          Layer.provide(HttpServer.layerServices),
+          Layer.provide(NodeServices.layer),
+        );
+      };
+
+      const context = yield* Layer.build(NodeServices.layer);
+
+      // 401 when unauthenticated, 403 when missing operate scope.
+      for (const [mode, expectedStatus] of [
+        ["unauthorized", 401],
+        ["missing-scope", 403],
+      ] as const) {
+        const { handler, dispose } = HttpRouter.toWebHandler(buildMergedRoutes(mode), {
+          disableLogger: true,
+        });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const res = yield* Effect.promise(() =>
+          handler(
+            new Request(`http://localhost${VOICE_CONVERSE_STREAM_PATH}`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({}),
+            }),
+            context,
+          ),
+        );
+        expect(res.status).toBe(expectedStatus);
+      }
+
+      const { handler, dispose } = HttpRouter.toWebHandler(buildMergedRoutes("ok"), {
+        disableLogger: true,
+      });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      // 400 on invalid payload.
+      const invalid = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost${VOICE_CONVERSE_STREAM_PATH}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: "" }),
+          }),
+          context,
+        ),
+      );
+      expect(invalid.status).toBe(400);
+
+      // Pre-warm via existing /api/voice/converse/session, then stream via /api/voice/converse/stream.
+      const prewarm = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/voice/converse/session", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "porch-call",
+              instructions: "Answer briefly.",
+              helper: "call",
+            }),
+          }),
+          context,
+        ),
+      );
+      expect(prewarm.status).toBe(200);
+
+      const streamRes = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost${VOICE_CONVERSE_STREAM_PATH}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "porch-call",
+              instructions: "Answer briefly.",
+              context: "<board></board>",
+              utterance: "Open Porch Lamp",
+              helper: "call",
+            }),
+          }),
+          context,
+        ),
+      );
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
+      expect(streamRes.headers.get("cache-control")).toContain("no-transform");
+      const body = yield* Effect.promise(() => streamRes.text());
+      const frames = body
+        .split("\n\n")
+        .map((block) => block.trim())
+        .filter((block) => block.startsWith("data:"))
+        .map((block) => JSON.parse(block.slice("data:".length).trim()));
+      expect(frames).toEqual([
+        { type: "delta", text: '{open "Porch Lamp"} ' },
+        { type: "delta", text: "Opening Porch Lamp." },
+        {
+          type: "done",
+          result: {
+            speech: "",
+            action: "none",
+            hold: false,
+            text: '{open "Porch Lamp"} Opening Porch Lamp.',
+            usage: null,
+            warm: true,
+          },
+        },
+      ]);
+
+      // Existing non-streaming POST /api/voice/converse still works identically on the same warm session.
+      const legacy = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/voice/converse", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "porch-call",
+              instructions: "Answer briefly.",
+              context: "<board></board>",
+              utterance: "Check Rain Chart",
+              helper: "call",
+            }),
+          }),
+          context,
+        ),
+      );
+      expect(legacy.status).toBe(200);
+      expect(yield* Effect.promise(() => legacy.json())).toMatchObject({
+        text: "Rain Chart ready.",
+        warm: true,
+      });
+    }),
 );

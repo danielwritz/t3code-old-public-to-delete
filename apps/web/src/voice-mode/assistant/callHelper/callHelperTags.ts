@@ -19,8 +19,22 @@ export type HelperTag =
       readonly text?: string;
       readonly steer?: Steer;
     }
-  | { readonly kind: "stop" | "resume" | "open" | "later"; readonly ref: string }
-  | { readonly kind: "ask" | "hold" | "silent" | "quiet" | "back" };
+  | {
+      readonly kind: "stop" | "resume" | "open" | "open-task" | "later";
+      readonly ref: string;
+    }
+  | { readonly kind: "card-note"; readonly text: string }
+  | {
+      readonly kind:
+        | "ask"
+        | "hold"
+        | "silent"
+        | "quiet"
+        | "back"
+        | "triage-start"
+        | "next-task"
+        | "skip-task";
+    };
 
 const Q = String.raw`["“]([^"”]*)["”]`;
 const id = (s: string | undefined) => (s ?? "").toUpperCase();
@@ -53,12 +67,29 @@ const FORMS: ReadonlyArray<readonly [RegExp, (m: RegExpExecArray) => HelperTag]>
   [/^stop\s+(R\d+)$/i, (m) => ({ kind: "stop", ref: id(m[1]) })],
   [/^resume\s+(R\d+)$/i, (m) => ({ kind: "resume", ref: id(m[1]) })],
   [/^later\s+(R\d+)$/i, (m) => ({ kind: "later", ref: id(m[1]) })],
+  [
+    new RegExp(String.raw`^open-task\s+${Q}$`, "i"),
+    (m) => ({ kind: "open-task", ref: text(m[1]) }),
+  ],
+  [/^open-task\s+([^"“”{}]+?)$/i, (m) => ({ kind: "open-task", ref: text(m[1]) })],
+  [
+    new RegExp(String.raw`^card-note\s+${Q}$`, "i"),
+    (m) => ({ kind: "card-note", text: text(m[1]) }),
+  ],
   [new RegExp(String.raw`^open\s+${Q}$`, "i"), (m) => ({ kind: "open", ref: text(m[1]) })],
   [/^open\s+([^"“”{}]+?)$/i, (m) => ({ kind: "open", ref: text(m[1]) })],
   [
-    /^(ask|hold|silent|quiet|back)$/i,
+    /^(ask|hold|silent|quiet|back|triage-start|next-task|skip-task)$/i,
     (m) => ({
-      kind: (m[1] ?? "").toLowerCase() as "ask" | "hold" | "silent" | "quiet" | "back",
+      kind: (m[1] ?? "").toLowerCase() as
+        | "ask"
+        | "hold"
+        | "silent"
+        | "quiet"
+        | "back"
+        | "triage-start"
+        | "next-task"
+        | "skip-task",
     }),
   ],
 ];
@@ -133,9 +164,67 @@ export function isTaskReadoutAsk(utterance: string): boolean {
 const ASK_TO_SEE =
   /\b(?:open|show|take (?:me|us)|bring (?:me|us)|(?:bring|pull) (?:(?:it|that(?: one)?) )?up|go (?:back to|(?:over )?there)|(?:go|switch|jump) (?:over )?to|let me see|can i see|look at|navigate to|head to|send (?:me|us) to|put (?:me|us) (?:on|in))\b/i;
 const NEGATED_OPEN_GUARD = new RegExp(
-  String.raw`\b(?:don['’]?t|never|(?<!why )not)(?: (?:please|just|ever|want to))? ${ASK_TO_SEE.source}`,
+  String.raw`\b(?:don['’]?t|never|(?<!why )not)(?: (?:please|just|ever|want to))? (?:${ASK_TO_SEE.source}|review|triage)\b`,
   "i",
 );
+const TASK_REVIEW_ASK =
+  /\b(?:review|triage|highest[- ]leverage|most urgent|top priority|blocking|waiting (?:task|card|decision|one)|decision card|tasks? queue)\b/i;
+const TOP_TASK_REF =
+  /\b(?:highest|most|top|biggest|first|next|best|urgent|important|leverage|priority|blocking)\b/i;
+const ASK_TRIAGE_START =
+  /\b(?:start|begin|run|open|do|enter)\s+(?:guided\s+)?triage\b|\b(?:triage|walk\s+(?:(?:me|us)\s+)?through|go\s+through|work\s+through)\s+(?:the\s+|my\s+)?(?:waiting\s+)?(?:tasks?|cards?|decisions?|queue|inbox|items?)\b|\bguided\s+triage\b/i;
+const NEGATED_TRIAGE_GUARD =
+  /\b(?:don['’]?t|never|not|stop|exit|cancel|no)\s+(?:start\s+|run\s+|do\s+)?(?:guided\s+)?triage\b|\b(?:don['’]?t|never)\s+(?:go|walk)\s+through\b/i;
+const ASK_NEXT_TASK =
+  /^(?:(?:ok|okay|so|and|now|please|just|all right|alright)\s+)*next(?:\s+(?:task|card|one|decision|item|please|now))?$|(?:\b(?:go|move|jump|advance|head|skip)\s+(?:on\s+)?to\s+the\s+next\b|\bnext\s+(?:task|card|one|decision|item)\b|\bmove\s+on(?:\s+to\s+the\s+next)?\b)/i;
+const NEGATED_NEXT_GUARD =
+  /\b(?:don['’]?t|never|not|wait)\s+(?:go|move|jump|advance)\s+(?:on|to\s+the\s+next)\b|\bnot\s+next\b/i;
+const ASK_SKIP_TASK =
+  /^(?:(?:ok|okay|so|and|now|please|just)\s+)*(?:skip|pass)(?:\s+(?:this|that|it|this one|that one|task|card|for now|please))?$|\b(?:skip\s+(?:this|that|it|the\s+(?:current\s+)?(?:task|card|one))|pass\s+on\s+(?:this|that)(?:\s+one)?|come\s+back\s+to\s+(?:this|that|it)\s+later)\b/i;
+const NEGATED_SKIP_GUARD = /\b(?:don['’]?t|never|not)\s+(?:skip|pass)\b/i;
+const NEGATED_NOTE_GUARD =
+  /\b(?:don['’]?t|never|not|no)\s+(?:add|leave|write|put|append|save|type)\s+(?:a\s+|any\s+|that\s+)?(?:note|comment|feedback)\b/i;
+
+/** True when the user's words ask to review a waiting task/card rather than raw thread chat. */
+export function isTaskReviewAsk(utterance: string): boolean {
+  const words = utterance.replace(/\s+/g, " ").trim();
+  if (!words || NEGATED_OPEN_GUARD.test(words)) return false;
+  return TASK_REVIEW_ASK.test(words);
+}
+
+function normalizeControlUtterance(utterance: string): string {
+  return utterance
+    .toLowerCase()
+    .replace(/[’‘]/g, "'")
+    .replace(/[^a-z0-9' -]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function askedToStartTriage(utterance: string, afterAsk: boolean): boolean {
+  const normalized = normalizeControlUtterance(utterance);
+  if (!normalized || NEGATED_TRIAGE_GUARD.test(normalized)) return false;
+  if (ASK_TRIAGE_START.test(normalized)) return true;
+  return afterAsk && SAYS_YES.test(normalized);
+}
+
+function askedForNextTask(utterance: string): boolean {
+  const normalized = normalizeControlUtterance(utterance);
+  if (!normalized || NEGATED_NEXT_GUARD.test(normalized)) return false;
+  return ASK_NEXT_TASK.test(normalized);
+}
+
+function askedToSkipTask(utterance: string): boolean {
+  const normalized = normalizeControlUtterance(utterance);
+  if (!normalized || NEGATED_SKIP_GUARD.test(normalized)) return false;
+  return ASK_SKIP_TASK.test(normalized);
+}
+
+function allowsCardNote(utterance: string, noteText: string): boolean {
+  const normalized = normalizeControlUtterance(utterance);
+  if (!noteText.trim() || !normalized) return false;
+  return !NEGATED_NOTE_GUARD.test(normalized);
+}
 /** A plain yes to an offer, with nothing else asked. */
 const YES_WORD = String.raw`(yes|yeah|yep|sure|ok(ay)?|please|do it|go ahead|go for it|start it|i want (it|that))`;
 export const SAYS_YES = new RegExp(String.raw`^\W*${YES_WORD}(\W+${YES_WORD})*[\s.!,]*$`, "i");
@@ -261,12 +350,17 @@ export function readReply(
     readonly afterAsk: boolean;
     readonly names: ReadonlyArray<string>;
     readonly canOpen?: (name: string) => boolean;
+    readonly canOpenTask?: (name: string) => boolean;
     readonly hasWaitingTask?: boolean;
   },
 ): HelperRead {
   const all = readTags(raw);
   const speech = spokenPart(raw);
-  if (/^\W*(work (new|same|in)|new "|in "|same R\d|stop R\d|open ")/i.test(speech))
+  if (
+    /^\W*(work (new|same|in)|new "|in "|same R\d|stop R\d|open "|open-task |triage-start\b|next-task\b|skip-task\b|card-note ")/i.test(
+      speech,
+    )
+  )
     return { tags: all, speech: "", guard: "tag spoken as words" };
   const wordLimit =
     input.hasWaitingTask &&
@@ -282,15 +376,39 @@ export function readReply(
     return (
       input.names.some((title) => matchesOpenTitle(title, name)) ||
       input.canOpen?.(name) ||
+      input.canOpenTask?.(name) ||
       (explicit && soundsNamed(name, words))
     );
   };
+  const askedTask = (name: string) => {
+    if (!name || NEGATED_OPEN_GUARD.test(words)) return false;
+    const explicit = ASK_TO_SEE.test(words) || isTaskReviewAsk(words);
+    if (!explicit && !(input.afterAsk && answersOpen(name, words))) return false;
+    return (
+      input.canOpenTask?.(name) ||
+      input.canOpen?.(name) ||
+      input.names.some((title) => matchesOpenTitle(title, name)) ||
+      (explicit && (soundsNamed(name, words) || TOP_TASK_REF.test(name)))
+    );
+  };
   const wantsBack = askedToGoBack(utterance);
-  const tags = all.filter(
-    (tag) => (tag.kind !== "open" || asked(tag.ref)) && (tag.kind !== "back" || wantsBack),
+  const wantsTriage = askedToStartTriage(utterance, input.afterAsk);
+  const wantsNext = askedForNextTask(utterance);
+  const wantsSkip = askedToSkipTask(utterance);
+  const tags = all.filter((tag) => {
+    if (tag.kind === "open") return asked(tag.ref);
+    if (tag.kind === "open-task") return askedTask(tag.ref);
+    if (tag.kind === "back") return wantsBack;
+    if (tag.kind === "triage-start") return wantsTriage;
+    if (tag.kind === "next-task") return wantsNext;
+    if (tag.kind === "skip-task") return wantsSkip;
+    if (tag.kind === "card-note") return allowsCardNote(utterance, tag.text);
+    return true;
+  });
+  const dropped = all.find(
+    (tag) => (tag.kind === "open" || tag.kind === "open-task") && !tags.includes(tag),
   );
-  const dropped = all.find((tag) => tag.kind === "open" && !tags.includes(tag));
-  if (dropped && dropped.kind === "open") {
+  if (dropped && (dropped.kind === "open" || dropped.kind === "open-task")) {
     return {
       tags,
       speech: `I stayed here. Say "open ${dropped.ref}" to see it.`,

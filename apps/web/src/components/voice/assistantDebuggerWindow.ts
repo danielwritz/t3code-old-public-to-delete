@@ -57,24 +57,41 @@ export async function openAssistantDebuggerWindow(title: string): Promise<boolea
     await window.desktopBridge?.allowThreadPopout(name);
     const child = window.open("about:blank", name, "popup,width=560,height=720");
     if (child === null) return false;
-    makeNodesWithThisDocument(child.document);
-    const stopStyles = mirrorDocumentStyles(child.document);
-    const stopButtons = trackWindowButtons(child.document, name);
-    child.document.title = title;
-    const closeHere = () => closeAssistantDebuggerWindow();
-    live = {
-      window: child,
-      stop: () => {
-        stopStyles();
-        stopButtons();
-        child.removeEventListener("pagehide", closeHere);
-        window.removeEventListener("pagehide", closeHere);
-      },
+    let stopStyles: (() => void) | null = null;
+    let stopButtons: (() => void) | null = null;
+    let cleanedUp = false;
+    const closeHere = () => {
+      if (live?.window === child) closeAssistantDebuggerWindow();
     };
-    // The user closing the window, or this page going away, ends the pop-out.
-    child.addEventListener("pagehide", closeHere);
-    window.addEventListener("pagehide", closeHere);
-    await stylesLoaded(child.document);
+    const cleanupChild = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      stopStyles?.();
+      stopButtons?.();
+      child.removeEventListener("pagehide", closeHere);
+      window.removeEventListener("pagehide", closeHere);
+    };
+    try {
+      makeNodesWithThisDocument(child.document);
+      stopStyles = mirrorDocumentStyles(child.document);
+      stopButtons = trackWindowButtons(child.document, name);
+      child.document.title = title;
+      live = {
+        window: child,
+        stop: cleanupChild,
+      };
+      // The user closing the window, or this page going away, ends the pop-out.
+      child.addEventListener("pagehide", closeHere);
+      window.addEventListener("pagehide", closeHere);
+      await stylesLoaded(child.document);
+    } catch {
+      if (live?.window === child) closeAssistantDebuggerWindow();
+      else {
+        cleanupChild();
+        if (!child.closed) child.close();
+      }
+      return false;
+    }
     if (live?.window !== child) return true;
     if (child.closed) {
       closeAssistantDebuggerWindow();

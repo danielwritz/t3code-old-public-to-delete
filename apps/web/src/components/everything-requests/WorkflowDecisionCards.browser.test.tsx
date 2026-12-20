@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { appendCardNote, CARD_NOTE_APPEND_EVENT } from "../design-area/CardNote";
 import { render } from "../../../test/render";
 import { EverythingSnoozed } from "./EverythingRequests";
 import {
@@ -93,6 +94,9 @@ describe("WorkflowDecisionCards", () => {
       />,
     );
     await expect.element(screen.getByText("Recommended")).toBeVisible();
+    // Each option renders once as a scannable card with zero redundant <ul> list below.
+    expect(screen.container.querySelector("[data-card-choices] ul")).toBeNull();
+    await expect.element(screen.getByText("High-legibility display font")).toBeVisible();
     await screen.getByLabelText("Note for Pick report heading font").fill("Reads great");
     await screen.getByRole("button", { name: /Lexend/ }).click();
 
@@ -866,7 +870,7 @@ describe("WorkflowDecisionCards Design Area", () => {
     expect(submitted).toEqual([{ runId: "door-1", name: "decision", choice: "Barn red" }]);
   });
 
-  it("never answers or arms a one-way card from inside the viewer", async () => {
+  it("arms and confirms a one-way card in 2 clicks inside Design Area while blocking keyboard shortcuts", async () => {
     const submitted: WorkflowAnswerPayload[] = [];
     const groups = doorCard({ clickOnly: true, pictures: true });
     await using screen = await render(
@@ -890,16 +894,71 @@ describe("WorkflowDecisionCards Design Area", () => {
     await screen.getByText("Three door colors are in the thread.").click();
     const area = page.getByRole("dialog", { name: DOOR_TITLE });
     await expect.element(area.getByRole("img", { name: "Barn red" }).first()).toBeVisible();
-    await expect.element(area.getByRole("button", { name: "Choose Sage green" })).toBeDisabled();
-    await expect.element(area.getByRole("button", { name: "Choose Barn red" })).toBeDisabled();
+    // Never shows Recommended / Suggested styling on a one-way card.
     await expect.element(area.getByText("Recommended")).not.toBeInTheDocument();
+    await expect.element(area.getByText("Suggested")).not.toBeInTheDocument();
+
+    // Negative case 1: number keys never arm or answer a one-way card inside Design Area.
     await userEvent.keyboard("1");
     await userEvent.keyboard("2");
-    await area.getByRole("button", { name: "Tasks" }).click();
-
     expect(submitted).toEqual([]);
-    await expect.element(screen.getByText("Confirm Sage green?")).not.toBeInTheDocument();
-    await expect.element(screen.getByText("Confirm Barn red?")).not.toBeInTheDocument();
+    expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+
+    // Step 1: clicking a choice arms the inline confirm bar without submitting.
+    await area.getByRole("button", { name: "Choose Barn red" }).click();
+    expect(submitted).toEqual([]);
+    await expect.element(area.getByRole("button", { name: 'Confirm "Barn red"' })).toBeVisible();
+
+    // Negative case 2: Cancel disarms cleanly without submitting.
+    await area.getByRole("button", { name: "Cancel" }).click();
+    expect(submitted).toEqual([]);
+    expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+
+    // Step 1 + Step 2: arm Sage green and click Confirm to submit once.
+    await area.getByRole("button", { name: "Choose Sage green" }).click();
+    await area.getByRole("button", { name: 'Confirm "Sage green"' }).click();
+    expect(submitted).toEqual([{ runId: "door-1", name: "decision", choice: "Sage green" }]);
+  });
+
+  it("captures spoken card-note feedback into the Design Area Ask back draft without answering a one-way card", async () => {
+    const submitted: WorkflowAnswerPayload[] = [];
+    const { asked, onAskBack } = askBackRecorder();
+    const groups = doorCard({ clickOnly: true });
+    await using screen = await render(
+      <WorkflowDecisionCardList
+        cards={groups.active}
+        onAnswer={async (input) => {
+          submitted.push(input);
+          return null;
+        }}
+        onAskBack={onAskBack}
+      />,
+    );
+
+    await screen.getByRole("button", { name: DOOR_TITLE }).click();
+    const area = page.getByRole("dialog", { name: DOOR_TITLE });
+    const noteInput = area.getByLabelText("Speak note to card");
+    await expect.element(noteInput).toHaveAttribute("data-card-note-input", "true");
+
+    // Spoken note via window event lands in Ask back draft and never arms or answers.
+    window.dispatchEvent(
+      new CustomEvent(CARD_NOTE_APPEND_EVENT, {
+        detail: { cardKey: null, text: "Check if matte finish is in stock." },
+      }),
+    );
+    await expect.element(noteInput).toHaveValue("Check if matte finish is in stock.");
+    expect(appendCardNote(groups.active[0]!.key, "Also check drying time.")).toBe(true);
+    await expect
+      .element(noteInput)
+      .toHaveValue("Check if matte finish is in stock. Also check drying time.");
+    expect(submitted).toEqual([]);
+    expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+
+    // Ask back sends the spoken feedback to the owning thread without answering the card.
+    await area.getByRole("button", { name: "Ask back" }).click();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.text).toContain("Check if matte finish is in stock. Also check drying time.");
+    expect(submitted).toEqual([]);
   });
 
   it("offers no viewer without an owner thread", async () => {

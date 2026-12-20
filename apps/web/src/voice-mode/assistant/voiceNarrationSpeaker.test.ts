@@ -170,4 +170,57 @@ describe("createNarrationSpeaker", () => {
     await expect(setup(false).speaker.speak("a", "hi", signal)).rejects.toThrow();
     await expect(setup().speaker.speak("unknown", "hi", signal)).rejects.toThrow();
   });
+
+  it("chunks multi-sentence Call Helper replies via StreamingSentenceExtractor and marks sentence 1 to yield", async () => {
+    const lines: Omit<NarrationItem, "id">[] = [];
+    const speaker = createNarrationSpeaker({
+      queue: {
+        enqueue: (item) => !!lines.push(item),
+        stopThread: () => {},
+        onStop: () => () => {},
+        onLineEnd: () => () => {},
+      },
+      resolveCall: () => voice,
+    });
+    const signal = new AbortController().signal;
+    const progress: number[] = [];
+    const reply = speaker.speak(
+      "a",
+      "The porch lamp is ready. The garden fence is clear.",
+      signal,
+      (chars) => progress.push(chars),
+      "helper_reply",
+    );
+
+    expect(lines.map((item) => item.text)).toEqual([
+      "The porch lamp is ready.",
+      "The garden fence is clear.",
+    ]);
+    expect(lines.map((item) => item.priority)).toEqual(["helper_reply", "helper_reply"]);
+    expect(lines.map((item) => item.yieldAfterSentence ?? false)).toEqual([true, false]);
+
+    // First sentence settles -> speak() stays pending until sentence 2 finishes, with cumulative progress.
+    let settled = false;
+    void reply.then(() => {
+      settled = true;
+    });
+    lines[0]!.onProgress?.(10);
+    lines[0]!.onSettled?.(false, 24);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    lines[1]!.onProgress?.(12);
+    lines[1]!.onSettled?.(false, 26);
+    await reply;
+    expect(settled).toBe(true);
+    expect(progress).toEqual([10, 24, 37, 51]);
+
+    // Negative case: unprompted worker_summary news does not set yieldAfterSentence.
+    const newsStart = lines.length;
+    const news = speaker.speak("a", "Rain Chart updated.", signal, undefined, "worker_summary");
+    expect(lines[newsStart]!.priority).toBe("worker_summary");
+    expect(lines[newsStart]!.yieldAfterSentence).toBeUndefined();
+    lines[newsStart]!.onSettled?.(false);
+    await news;
+  });
 });

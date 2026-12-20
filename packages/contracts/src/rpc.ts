@@ -810,6 +810,7 @@ export const WS_METHODS = {
   subscribeTerminalMetadata: "subscribeTerminalMetadata",
   subscribePreviewEvents: "subscribePreviewEvents",
   subscribeHtmlPreviewTheme: "subscribeHtmlPreviewTheme",
+  uiNavigate: "ui.navigate",
   subscribeDiscoveredLocalServers: "subscribeDiscoveredLocalServers",
   subscribeDeviceState: "subscribeDeviceState",
   subscribeServerConfig: "subscribeServerConfig",
@@ -2277,6 +2278,49 @@ const WsSubscribeHtmlPreviewThemeRpc = Rpc.make(WS_METHODS.subscribeHtmlPreviewT
   stream: true,
 });
 
+export const UiNavigateMode = Schema.Literals(["navigate", "cue"]);
+export type UiNavigateMode = typeof UiNavigateMode.Type;
+
+export const UiNavigateTarget = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("thread"),
+    threadId: ThreadId,
+    title: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("task_card"),
+    cardKey: Schema.String,
+    title: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("tasks_triage"),
+    cardKey: Schema.optionalKey(Schema.String),
+    title: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type UiNavigateTarget = typeof UiNavigateTarget.Type;
+
+export const UiNavigateEvent = Schema.Struct({
+  id: Schema.String,
+  /**
+   * "navigate" only when a live user-initiated turn/call requested it;
+   * "cue" for any background/subagent/idle call so background agents never hijack focus.
+   */
+  mode: UiNavigateMode,
+  target: UiNavigateTarget,
+  reason: Schema.optionalKey(Schema.String),
+  requestedByThreadId: Schema.optionalKey(ThreadId),
+  createdAt: Schema.String,
+});
+export type UiNavigateEvent = typeof UiNavigateEvent.Type;
+
+const WsUiNavigateRpc = Rpc.make(WS_METHODS.uiNavigate, {
+  payload: Schema.Struct({}),
+  success: UiNavigateEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsPreviewStopLocalServerRpc = Rpc.make(WS_METHODS.previewStopLocalServer, {
   payload: PreviewStopLocalServerInput,
   error: Schema.Union([PreviewStopLocalServerError, EnvironmentAuthorizationError]),
@@ -3048,6 +3092,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPreviewReportStatusRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,
+  WsUiNavigateRpc,
   WsPreviewStopLocalServerRpc,
   WsSubscribeDiscoveredLocalServersRpc,
   WsDeviceConfigureRpc,

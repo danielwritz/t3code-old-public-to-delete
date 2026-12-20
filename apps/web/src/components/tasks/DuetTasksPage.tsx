@@ -3,11 +3,13 @@ import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/co
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { ArrowLeftIcon, ChevronLeftIcon, ChevronRightIcon, MessageSquareIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useDesignAreaStore, type ActiveSurfaceSnapshot } from "~/designAreaStore";
 import { isElectron } from "~/env";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { useScreenThreadStore } from "~/screenThread/screenThreadState";
 import { useQuietThreadShell, useServerConfigs } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useEnvironmentScope } from "~/state/session";
@@ -24,13 +26,21 @@ import SideThreadPane from "../chat/SideThreadPane";
 import { useSideChat } from "../chat/useSideChat";
 import { DuetStartEverything } from "../sidebar/DuetSidebar";
 import {
+  GuidedTriageBar,
   RequestCardInlineDesignAreaView,
   useEverythingNeeds,
+  useTriageQueueSync,
 } from "../everything-requests/EverythingRequests";
 import {
   waitingCardForTask,
   type WaitingTaskCard,
 } from "../everything-requests/everythingRequests.logic";
+import {
+  findTriageItem,
+  requestCardKey,
+  triageSteps,
+  type DesignAreaTarget,
+} from "../everything-requests/triageQueue.logic";
 import { WorkflowCardInlineDesignAreaView } from "../everything-requests/WorkflowDecisionCards";
 import type { WorkflowDecisionCard } from "../everything-requests/workflowDecisionCards.logic";
 import { Button, InlineButton } from "../ui/button";
@@ -196,15 +206,119 @@ export function DuetTasksPage() {
   );
 }
 
+function ActiveDesignCardInspector({
+  waitingCard,
+  close,
+}: {
+  readonly waitingCard: WaitingTaskCard<WorkflowDecisionCard>;
+  readonly close: () => void;
+}) {
+  const navigate = useNavigate();
+  const threadRef =
+    waitingCard.kind === "workflow" ? waitingCard.card.ownerThread : waitingCard.card.thread;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1 border-b border-border/65 px-3 py-1 text-xs">
+        <div className="me-auto @min-[48rem]/workspace:hidden">
+          <InlineButton tone="muted" onClick={close}>
+            <ArrowLeftIcon className="size-3.5" />
+            <T>Tasks</T>
+          </InlineButton>
+        </div>
+        {threadRef ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="ms-auto"
+            onClick={() =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(threadRef),
+              })
+            }
+          >
+            <MessageSquareIcon className="size-3.5" />
+            <T>Open thread</T>
+          </Button>
+        ) : null}
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        {waitingCard.kind === "workflow" ? (
+          <WorkflowCardInlineDesignAreaView card={waitingCard.card} onClose={close} />
+        ) : (
+          <RequestCardInlineDesignAreaView card={waitingCard.card} onClose={close} />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function EnabledTasksPage() {
   const navigate = useNavigate();
-  const { task } = useSearch({ from: "/_chat/tasks" });
+  const { task, card: cardParam, triage: triageParam } = useSearch({ from: "/_chat/tasks" });
   const [saved] = useEverythingThread();
   const primary = usePrimaryEnvironmentId();
   const env = saved?.environmentId ?? primary;
   const [query, setQuery] = useState<string | null>(null);
   const queue = useEverythingQueue(saved, query ?? "");
   const needs = useEverythingNeeds(saved);
+  useTriageQueueSync(needs.queue);
+
+  const designTarget = useDesignAreaStore((state) => state.target);
+  const appliedCardParam = useRef<string | null>(null);
+  const appliedTriageParam = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the card named in the `/tasks?card=` URL search param once its snapshot loads
+  useEffect(() => {
+    if (!cardParam) {
+      appliedCardParam.current = null;
+      return;
+    }
+    if (appliedCardParam.current === cardParam) return;
+    const match = findTriageItem(needs.queue, cardParam);
+    if (match && match !== "unclear" && match.target) {
+      appliedCardParam.current = cardParam;
+      useDesignAreaStore.getState().openTarget(match.target);
+    }
+  }, [cardParam, needs.queue]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts Guided Triage from the `/tasks?triage=1` URL search param once waiting cards load
+  useEffect(() => {
+    if (!triageParam) {
+      appliedTriageParam.current = false;
+      return;
+    }
+    if (appliedTriageParam.current) return;
+    if (triageSteps(needs.queue).length > 0) {
+      appliedTriageParam.current = true;
+      useDesignAreaStore.getState().startTriage(needs.queue);
+    }
+  }, [triageParam, needs.queue]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the mounted `/tasks` surface in the external Screen sight store and clears on unmount
+  useEffect(() => {
+    const setSurface = (
+      useScreenThreadStore.getState() as {
+        setActiveSurface?: (next: ActiveSurfaceSnapshot | null) => void;
+      }
+    ).setActiveSurface;
+    if (!setSurface) return;
+    if (designTarget === null) {
+      setSurface({
+        kind: "tasks",
+        cardKey: null,
+        cardTitle: null,
+        ownerTitle: null,
+        activeView: "list",
+      });
+    }
+    return () => {
+      if (useDesignAreaStore.getState().target === null) {
+        setSurface(null);
+      }
+    };
+  }, [designTarget]);
+
   const { important, resolved, tiles } = queue.tasks;
   const tileTasks = tiles.flatMap((tile) => [tile.task, ...tile.helpers]);
   const [wide, setWide] = useState(false);
@@ -224,17 +338,45 @@ function EnabledTasksPage() {
         ? important
         : [current]
     : important;
+
+  const activeDesignCard: WaitingTaskCard<WorkflowDecisionCard> | null = (() => {
+    if (!designTarget) return null;
+    if (designTarget.kind === "workflow") {
+      const match = needs.workflowDecisions.active.find((card) => card.key === designTarget.key);
+      return match ? { kind: "workflow", card: match } : null;
+    }
+    const match = needs.cards.find((card) => requestCardKey(card) === designTarget.key);
+    return match ? { kind: "request", card: match } : null;
+  })();
+
   const waitingCard = current?.context ? waitingCardForTask(current.context.ref, needs) : null;
   const select = (row?: DuetTask) => {
     dismiss(!row);
+    if (useDesignAreaStore.getState().target !== null) {
+      useDesignAreaStore.getState().close();
+    }
     void navigate({ to: "/tasks", search: row ? { task: row.key } : {}, replace: true });
+  };
+  const closeDesignCard = () => {
+    useDesignAreaStore.getState().close();
+    if (cardParam || triageParam) {
+      void navigate({ to: "/tasks", search: task ? { task } : {}, replace: true });
+    }
+  };
+  const syncUrlForTarget = (next: DesignAreaTarget | null) => {
+    void navigate({
+      to: "/tasks",
+      search: next ? { card: next.key } : task ? { task } : {},
+      replace: true,
+    });
   };
   // Do not subscribe to an invisible inspector on narrow screens.
   const measure = (node: HTMLDivElement | null) => {
     if (!node) return;
     return observeResize(node, () => setWide(node.clientWidth >= 768));
   };
-  const detail = !!task && !!current;
+  const hasTriageSteps = triageSteps(needs.queue).length > 0;
+  const detail = activeDesignCard !== null || (!!task && !!current);
   return (
     <SidebarInset className="h-dvh min-h-0 min-w-0 overflow-hidden">
       <WorkspacePageHeader electron={isElectron} className="border-b border-border/65">
@@ -242,6 +384,11 @@ function EnabledTasksPage() {
           <T>Tasks</T>
         </h1>
       </WorkspacePageHeader>
+      {hasTriageSteps ? (
+        <div className="shrink-0 border-b border-border/65 px-3 py-1.5">
+          <GuidedTriageBar queue={needs.queue} onSelectTarget={syncUrlForTarget} />
+        </div>
+      ) : null}
       <div ref={measure} className="@container/workspace flex min-h-0 flex-1">
         <section
           className={cn(
@@ -274,7 +421,13 @@ function EnabledTasksPage() {
             detail ? "flex" : "hidden",
           )}
         >
-          {current ? (
+          {activeDesignCard ? (
+            <ActiveDesignCardInspector
+              key={designTarget!.key}
+              waitingCard={activeDesignCard}
+              close={closeDesignCard}
+            />
+          ) : current ? (
             <TaskInspector
               key={current.key}
               task={current}

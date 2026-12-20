@@ -3,12 +3,14 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, SpeechSynthesisCatalog, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { DEFAULT_KOKORO_TIMEOUT_MS } from "./localKokoroTts";
 import { NARRATION_STAGES, type NarrationStage } from "./recording/types";
 import { DEFAULT_ELEVENLABS_VOICE_ID, useVoiceModeStore } from "./voiceModeStore";
 import {
   KOKORO_REPROBE_MS,
   prefersLocalKokoro,
   VoiceNarrationQueue,
+  YIELD_FADE_MS,
   type NarrationLineEnd,
 } from "./voiceNarrationQueue";
 
@@ -292,7 +294,7 @@ describe("VoiceNarrationQueue", () => {
       },
     );
 
-    it("falls back after four seconds when Kokoro never delivers the body", async () => {
+    it("falls back after eight seconds when Kokoro never delivers the body", async () => {
       vi.useFakeTimers();
       const voice = call();
       useVoiceModeStore.getState().updateSettings({ ttsProvider: "auto" });
@@ -305,7 +307,7 @@ describe("VoiceNarrationQueue", () => {
       queue.setEnvironmentCapabilities({ localKokoroAvailable: true });
       queue.onStage((stage) => stages.push(stage));
       queue.enqueue({ ...voice, text: "Garden Fence" });
-      await vi.advanceTimersByTimeAsync(3999);
+      await vi.advanceTimersByTimeAsync(DEFAULT_KOKORO_TIMEOUT_MS - 1);
       expect(stages.at(-1)?.stage).toBe("synthesis_requested");
       await vi.advanceTimersByTimeAsync(1);
       expect(stages.at(-1)).toMatchObject({
@@ -1397,5 +1399,398 @@ describe("VoiceNarrationQueue while the user is talking (#22)", () => {
     played[4]!.finish();
     await flushQueue(() => expect(queue.isSpeaking()).toBe(false));
     expect(events).toHaveLength(3);
+  });
+
+  it("yieldAfterSentence lets a short lower-priority sentence finish cleanly or fades within 400 ms", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = useVoiceModeStore.getState();
+      const threadKey = store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+      store.updateSettings({ ttsProvider: "system" });
+      const plays: Array<{
+        readonly text: string;
+        readonly faded: number[];
+        readonly finish: () => void;
+      }> = [];
+      const ends: NarrationLineEnd[] = [];
+      const queue = new VoiceNarrationQueue({
+        resolveConnection: () => null,
+        playChime: () => {},
+        createSystemPlayer: (text) => {
+          const done = Promise.withResolvers<void>();
+          const faded: number[] = [];
+          return {
+            kind: "system",
+            fadeOut: (ms) => faded.push(ms),
+            play: () => {
+              plays.push({ text, faded, finish: done.resolve });
+              return done.promise;
+            },
+            stop: () => done.resolve(),
+          };
+        },
+      });
+      queue.onLineEnd((end) => ends.push(end));
+      expect(queue.yieldAfterSentence()).toBe(false);
+
+      // Case 1: active chatter sentence finishes naturally before 400 ms -> helper_reply plays right after.
+      queue.enqueue({
+        threadKey,
+        threadTitle: "Porch Lamp",
+        environmentId: envId,
+        text: "Rain Chart sentence one.",
+        priority: "unsolicited_update",
+      });
+      queue.enqueue({
+        threadKey,
+        threadTitle: "Porch Lamp",
+        environmentId: envId,
+        text: "Rain Chart sentence two.",
+        priority: "unsolicited_update",
+      });
+      await flushQueue(() => expect(plays).toHaveLength(1));
+
+      queue.enqueue({
+        threadKey,
+        threadTitle: "Porch Lamp",
+        environmentId: envId,
+        text: "Porch Lamp is ready.",
+        priority: "helper_reply",
+        yieldAfterSentence: true,
+      });
+      expect(plays[0]!.faded).toEqual([YIELD_FADE_MS]);
+      await vi.advanceTimersByTimeAsync(150);
+      // Natural sentence boundary reached at 150 ms (< 400 ms): finishes cleanly, not interrupted!
+      plays[0]!.finish();
+      await flushQueue(() => expect(plays).toHaveLength(2));
+      expect(ends[0]).toMatchObject({ text: "Rain Chart sentence one.", interrupted: false });
+      expect(plays[1]!.text).toBe("Porch Lamp is ready.");
+      plays[1]!.finish();
+
+      // Case 2: active chatter sentence runs past 400 ms -> fades & yields at 400 ms deadline.
+      await flushQueue(() => expect(plays).toHaveLength(3));
+      expect(plays[2]!.text).toBe("Rain Chart sentence two.");
+      queue.enqueue({
+        threadKey,
+        threadTitle: "Porch Lamp",
+        environmentId: envId,
+        text: "Garden Fence check complete.",
+        priority: "helper_reply",
+        yieldAfterSentence: true,
+      });
+      await vi.advanceTimersByTimeAsync(YIELD_FADE_MS - 1);
+      expect(plays).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushQueue(() => expect(plays).toHaveLength(4));
+      expect(ends.at(-1)).toMatchObject({ text: "Rain Chart sentence two.", interrupted: true });
+      expect(plays[3]!.text).toBe("Garden Fence check complete.");
+      plays[3]!.finish();
+      await flushQueue(() => expect(queue.isSpeaking()).toBe(false));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts stale in-flight Kokoro HTTP requests on prep yield without disabling Kokoro", async () => {
+    const store = useVoiceModeStore.getState();
+    const threadKey = store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+    store.updateSettings({ ttsProvider: "auto" });
+
+    const requests: Array<{
+      readonly text: string;
+      readonly signal: AbortSignal;
+      readonly resolve: (value: { readonly url: string }) => void;
+      readonly reject: (reason?: unknown) => void;
+    }> = [];
+    const played: string[] = [];
+    const systemSpoken: string[] = [];
+    const queue = new VoiceNarrationQueue({
+      resolveConnection: () => null,
+      playChime: () => {},
+      synthesizeLocalKokoro: (payload, signal) =>
+        new Promise((resolve, reject) => {
+          requests.push({ text: payload.text, signal, resolve, reject });
+          signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+      createStreamPlayer: (url) => ({
+        kind: "stream",
+        play: async () => {
+          played.push(url);
+        },
+        stop: () => {},
+      }),
+      createSystemPlayer: (text) => ({
+        kind: "system",
+        play: async () => {
+          systemSpoken.push(text);
+        },
+        stop: () => {},
+      }),
+    });
+    queue.setEnvironmentCapabilities({ localKokoroAvailable: true });
+
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Garden Fence update.",
+      priority: "unsolicited_update",
+    });
+    await flushQueue(() => expect(requests).toHaveLength(1));
+    expect(requests[0]!.signal.aborted).toBe(false);
+
+    // Higher-priority direct reply arrives while Kokoro is still synthesizing the lower-priority line.
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Porch Lamp is ready.",
+      priority: "helper_reply",
+    });
+    // Stale Kokoro request aborted immediately so single-GPU Kokoro never races itself.
+    expect(requests[0]!.signal.aborted).toBe(true);
+
+    await flushQueue(() => expect(requests).toHaveLength(2));
+    expect(requests[1]!.text).toBe("Porch Lamp is ready.");
+    requests[1]!.resolve({ url: "blob:porch-lamp" });
+
+    // Once Porch Lamp finishes, Garden Fence re-synthesizes fresh on Kokoro (never fell back to system!).
+    await flushQueue(() => expect(requests).toHaveLength(3));
+    expect(requests[2]!.text).toBe("Garden Fence update.");
+    requests[2]!.resolve({ url: "blob:garden-fence" });
+
+    await flushQueue(() => expect(played).toEqual(["blob:porch-lamp", "blob:garden-fence"]));
+    expect(systemSpoken).toEqual([]);
+  });
+
+  it("re-inserts a line delayed by userIsTalking() in priority order instead of unshifting ahead of helper_reply", async () => {
+    const store = useVoiceModeStore.getState();
+    const threadKey = store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+    store.updateSettings({ ttsProvider: "elevenlabs" });
+
+    const pendingLow = Promise.withResolvers<{ readonly url: string }>();
+    const played: string[] = [];
+    const queue = new VoiceNarrationQueue({
+      resolveConnection: () => fakeConnection,
+      playChime: () => {},
+      startStreamSynthesis: async (_conn, _provider, payload) =>
+        payload.text === "Garden Fence background note 1."
+          ? pendingLow.promise
+          : { url: payload.text },
+      createStreamPlayer: (url) => ({
+        kind: "stream",
+        play: async () => {
+          played.push(url);
+        },
+        stop: () => {},
+      }),
+    });
+
+    // 1. Two low-priority lines enter; line 1 starts synthesizing, line 2 waits in the queue.
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Garden Fence background note 1.",
+      priority: "unsolicited_update",
+    });
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Garden Fence background note 2.",
+      priority: "unsolicited_update",
+    });
+    await Promise.resolve();
+
+    // 2. User starts talking while line 1 is preparing; line 1 finishes preparing and re-queues
+    // ahead of line 2 (same lane), while a higher-priority helper_reply enters during the pause.
+    store.setMicState({ micPhase: "speech-detected" });
+    pendingLow.resolve({ url: "Garden Fence background note 1." });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(played).toEqual([]);
+
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Porch Lamp direct answer.",
+      priority: "helper_reply",
+    });
+    expect(played).toEqual([]);
+
+    // 3. User finishes talking: helper_reply (2) plays first, then re-queued note 1 before note 2.
+    store.setMicState({ micPhase: "listening" });
+    await flushQueue(() =>
+      expect(played).toEqual([
+        "Porch Lamp direct answer.",
+        "Garden Fence background note 1.",
+        "Garden Fence background note 2.",
+      ]),
+    );
+  });
+
+  it("keeps Kokoro enabled after one timeout, disables after two consecutive timeouts, and rescues stream failures via Kokoro", async () => {
+    const store = useVoiceModeStore.getState();
+    const threadKey = store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+    store.updateSettings({ ttsProvider: "auto" });
+
+    // Part A: 1st timeout falls back for that line only; 2nd line still uses Kokoro;
+    // 2 consecutive timeouts disable Kokoro until reprobe.
+    let attempt = 0;
+    const kokoroTexts: string[] = [];
+    const systemTexts: string[] = [];
+    const streamUrls: string[] = [];
+    const queue = new VoiceNarrationQueue({
+      resolveConnection: () => null,
+      playChime: () => {},
+      synthesizeLocalKokoro: async (payload) => {
+        attempt++;
+        kokoroTexts.push(payload.text);
+        if (attempt === 1 || attempt === 3 || attempt === 4) {
+          throw new DOMException("Timed out", "TimeoutError");
+        }
+        return { url: `blob:kokoro-${attempt}` };
+      },
+      createStreamPlayer: (url) => ({
+        kind: "stream",
+        play: async () => {
+          streamUrls.push(url);
+        },
+        stop: () => {},
+      }),
+      createSystemPlayer: (text) => ({
+        kind: "system",
+        play: async () => {
+          systemTexts.push(text);
+        },
+        stop: () => {},
+      }),
+    });
+    queue.setEnvironmentCapabilities({ localKokoroAvailable: true });
+
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Line one slow.",
+    });
+    await flushQueue(() => expect(systemTexts).toEqual(["Line one slow."]));
+
+    // Next line still tries Kokoro (single timeout did NOT disable it) and succeeds!
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Line two fast.",
+    });
+    await flushQueue(() => expect(streamUrls).toEqual(["blob:kokoro-2"]));
+
+    // Two consecutive timeouts (attempts 3 & 4) disable Kokoro so line five skips straight to fallback.
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Line three timeout.",
+    });
+    await flushQueue(() => expect(systemTexts).toHaveLength(2));
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Line four timeout.",
+    });
+    await flushQueue(() => expect(systemTexts).toHaveLength(3));
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Line five after disable.",
+    });
+    await flushQueue(() => expect(systemTexts).toHaveLength(4));
+    expect(kokoroTexts).toEqual([
+      "Line one slow.",
+      "Line two fast.",
+      "Line three timeout.",
+      "Line four timeout.",
+    ]);
+
+    // Part B: failed stream backend tries ready Kokoro before dropping to System voice.
+    store.updateSettings({ ttsProvider: "elevenlabs" });
+    const rescuedUrls: string[] = [];
+    const rescuedSystem: string[] = [];
+    const rescueQueue = new VoiceNarrationQueue({
+      resolveConnection: () => fakeConnection,
+      playChime: () => {},
+      startStreamSynthesis: async () => {
+        throw new Error("ElevenLabs key missing");
+      },
+      synthesizeLocalKokoro: async () => ({ url: "blob:kokoro-rescue" }),
+      createStreamPlayer: (url) => ({
+        kind: "stream",
+        play: async () => {
+          rescuedUrls.push(url);
+        },
+        stop: () => {},
+      }),
+      createSystemPlayer: (text) => ({
+        kind: "system",
+        play: async () => {
+          rescuedSystem.push(text);
+        },
+        stop: () => {},
+      }),
+    });
+    rescueQueue.setEnvironmentCapabilities({
+      elevenLabsKeyAvailable: true,
+      localKokoroAvailable: true,
+    });
+    rescueQueue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Rain Chart summary.",
+    });
+    await flushQueue(() => expect(rescuedUrls).toEqual(["blob:kokoro-rescue"]));
+    expect(rescuedSystem).toEqual([]);
+  });
+
+  it("re-probes Kokoro on first enqueue when cold-start probe ran before any call opened", async () => {
+    const store = useVoiceModeStore.getState();
+    store.updateSettings({ ttsProvider: "auto" });
+    let probeCount = 0;
+    const played: string[] = [];
+    const queue = new VoiceNarrationQueue({
+      resolveConnection: () => null,
+      playChime: () => {},
+      probeLocalKokoro: async () => {
+        probeCount++;
+        return { available: probeCount >= 2 };
+      },
+      synthesizeLocalKokoro: async () => ({ url: "blob:kokoro-cold-start" }),
+      createStreamPlayer: (url) => ({
+        kind: "stream",
+        play: async () => {
+          played.push(url);
+        },
+        stop: () => {},
+      }),
+    });
+    // Flush cold-start probe to completion (while 0 calls are open -> reprobe timer stays off).
+    await flushQueue(() => expect(probeCount).toBe(1));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Later, the user joins a call and the first line enqueues -> re-probes and wins Kokoro!
+    const threadKey = store.joinThread({ threadRef: refA, title: "Porch Lamp" });
+    queue.enqueue({
+      threadKey,
+      threadTitle: "Porch Lamp",
+      environmentId: envId,
+      text: "Porch Lamp ready.",
+    });
+    await flushQueue(() => expect(played).toEqual(["blob:kokoro-cold-start"]));
+    expect(probeCount).toBe(2);
   });
 });

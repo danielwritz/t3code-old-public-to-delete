@@ -453,6 +453,25 @@ export const EnvironmentVoiceConverseResult = Schema.Struct({
 });
 export type EnvironmentVoiceConverseResult = typeof EnvironmentVoiceConverseResult.Type;
 
+export const VOICE_CONVERSE_STREAM_PATH = "/api/voice/converse/stream";
+
+/** Server-sent event frames emitted by `POST /api/voice/converse/stream`. */
+export const EnvironmentVoiceConverseStreamEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("delta"),
+    text: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("done"),
+    result: EnvironmentVoiceConverseResult,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    detail: Schema.String,
+  }),
+]);
+export type EnvironmentVoiceConverseStreamEvent = typeof EnvironmentVoiceConverseStreamEvent.Type;
+
 /** Instructions start the session ahead of the first turn; null ends it when the call does. */
 export const EnvironmentVoiceConverseSessionRequest = Schema.Struct({
   sessionId: VoiceConverseSessionId,

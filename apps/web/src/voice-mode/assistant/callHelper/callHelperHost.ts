@@ -32,6 +32,13 @@ import { AsyncResult } from "effect/reactivity";
 
 import { newMessageId, newThreadId } from "../../../lib/utils";
 import { useComposerDraftStore } from "../../../composerDraftStore";
+import {
+  selectActiveTriageItem,
+  selectTriagePosition,
+  useDesignAreaStore,
+  type DesignAreaState,
+} from "../../../designAreaStore";
+import { useRightPanelStore } from "../../../rightPanelStore";
 import { sendToThreadOrDraft } from "../../../lib/draftFirstSend";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { resolveProjectDefaultProviderModelSelection } from "../../../providerInstances";
@@ -56,6 +63,15 @@ import {
   type WorkflowDecisionCard,
 } from "../../../components/everything-requests/workflowDecisionCards.logic";
 import {
+  blockingCounts,
+  blockingKey,
+  buildTriageQueue,
+  findTriageItem,
+  triageBadge,
+  triageSteps,
+  type TriageItem,
+} from "../../../components/everything-requests/triageQueue.logic";
+import {
   type ScreenThreadState,
   useScreenThreadStore,
 } from "../../../screenThread/screenThreadState";
@@ -69,7 +85,9 @@ import { withScreenSight } from "../../screenSight/screenSightApp";
 import type { ScreenSightTurn } from "../../screenSight/screenSightTurn";
 import { matchThreadName, readVoiceEverythingRef } from "../../voiceCallIntents";
 import type {
+  CallHelperActiveCard,
   CallHelperGoBackResult,
+  CallHelperTaskNavResult,
   CallHelperThread,
   LiveTaskDetails,
   LookSettled,
@@ -77,6 +95,7 @@ import type {
 } from "./callHelper";
 import type { BoardDecisionCard, ScreenNow, TypedLine } from "./callHelperBoard";
 import type { Steer } from "./callHelperTags";
+import { buildThreadAliasIndex, resolveSpokenTarget } from "./threadAliasIndex";
 import {
   changesWork,
   forgetSecondLookRun,
@@ -270,9 +289,26 @@ export function hubThreadNamed(
     true,
   );
   if (match.kind === "two") return "unclear";
-  if (match.kind === "none") return undefined;
-  const found = match.thread;
-  return { threadId: found.threadRef.threadId, title: plain(found.title) };
+  if (match.kind === "one") {
+    const found = match.thread;
+    return { threadId: found.threadRef.threadId, title: plain(found.title) };
+  }
+  const index = buildThreadAliasIndex({
+    threads: open.map((shell) => ({
+      threadId: shell.id,
+      title: plain(shell.title),
+      state: STATE_WORDS[stateOf(shell)] ?? stateOf(shell),
+    })),
+  });
+  const resolved = resolveSpokenTarget(name, index, {
+    filterKind: "thread",
+    minConfidence: 0.78,
+  });
+  if (resolved.kind === "ambiguous") return "unclear";
+  if (resolved.kind === "match" && resolved.threadId) {
+    return { threadId: resolved.threadId, title: plain(resolved.entry.title) };
+  }
+  return undefined;
 }
 
 /**
@@ -753,7 +789,9 @@ function readPendingQuestionDetails(
 }
 
 /** Reads active durable workflow decision cards passively from `appAtomRegistry` (no new polling). */
-function readLoadedWorkflowDecisionCards(environmentId: EnvironmentId): BoardDecisionCard[] {
+function readLoadedWorkflowDecisionCardsSnapshot(
+  environmentId: EnvironmentId,
+): ReadonlyArray<WorkflowDecisionCard> {
   const atom = serverEnvironment.workflowsLive({ environmentId, input: {} });
   const node = appAtomRegistry.getNodes().get(atom);
   if (!node) return [];
@@ -763,9 +801,140 @@ function readLoadedWorkflowDecisionCards(environmentId: EnvironmentId): BoardDec
     AsyncResult.value(result),
   );
   if (!snapshot) return [];
-  return workflowDecisionCards(environmentId, snapshot)
-    .active.slice(0, MAX_WORKFLOW_CARDS_ON_BOARD)
+  return workflowDecisionCards(environmentId, snapshot).active;
+}
+
+function readLoadedWorkflowDecisionCards(environmentId: EnvironmentId): BoardDecisionCard[] {
+  return readLoadedWorkflowDecisionCardsSnapshot(environmentId)
+    .slice(0, MAX_WORKFLOW_CARDS_ON_BOARD)
     .map(formatWorkflowDecisionCard);
+}
+
+/**
+ * Task-first Design Area navigation actions for Call Helper (`{open-task}`, `{triage-start}`,
+ * `{next-task}`, `{skip-task}`, `{card-note}`, and upgraded `{open}`).
+ */
+export function createCallHelperTaskNav(deps: {
+  readonly getQueue: () => ReadonlyArray<TriageItem>;
+  readonly ensureTasksPanelOpen: () => void;
+  readonly getStore?: () => DesignAreaState;
+}) {
+  const store = () => deps.getStore?.() ?? useDesignAreaStore.getState();
+
+  const describeTarget = (
+    key: string,
+    queue: ReadonlyArray<TriageItem>,
+  ): CallHelperTaskNavResult => {
+    const item = queue.find((entry) => entry.key === key);
+    if (!item) return { ok: false, reason: "not_found" };
+    const steps = triageSteps(queue);
+    const index = steps.findIndex((entry) => entry.key === key);
+    return {
+      ok: true,
+      key: item.key,
+      title: item.title,
+      position: index === -1 ? null : index + 1,
+      total: steps.length,
+      badge: triageBadge(item),
+    };
+  };
+
+  const resolveTriageItem = (
+    queue: ReadonlyArray<TriageItem>,
+    nameOrKey: string,
+  ): TriageItem | "unclear" | null => {
+    const direct = findTriageItem(queue, nameOrKey);
+    if (direct !== null && direct !== undefined) return direct;
+    const openable = queue.filter((item) => item.target !== null);
+    if (openable.length === 0) return null;
+    const index = buildThreadAliasIndex({
+      cards: openable.map((item) => ({
+        cardKey: item.key,
+        title: item.title,
+        ownerThreadId: item.ownerThread?.threadId ?? item.thread?.threadId ?? null,
+        ownerTitle: item.ownerTitle,
+        clickOnly: item.clickOnly,
+        urgent: item.urgent,
+        blockingCount: item.blocks,
+      })),
+    });
+    const resolved = resolveSpokenTarget(nameOrKey, index, {
+      filterKind: "task",
+      preferTasks: true,
+    });
+    if (resolved.kind === "ambiguous") return "unclear";
+    if (resolved.kind === "match" && resolved.cardKey) {
+      return openable.find((item) => item.key === resolved.cardKey) ?? null;
+    }
+    return null;
+  };
+
+  return {
+    canOpenTask(nameOrKey: string): boolean {
+      const match = resolveTriageItem(deps.getQueue(), nameOrKey);
+      return match === "unclear" || Boolean(match && match.target !== null);
+    },
+    openTask(nameOrKey: string): CallHelperTaskNavResult {
+      const queue = deps.getQueue();
+      if (triageSteps(queue).length === 0) return { ok: false, reason: "empty" };
+      const match = resolveTriageItem(queue, nameOrKey);
+      if (match === "unclear") return { ok: false, reason: "unclear" };
+      if (!match || !match.target) return { ok: false, reason: "not_found" };
+      const s = store();
+      s.publishQueue(queue);
+      deps.ensureTasksPanelOpen();
+      s.openTarget(match.target, null);
+      return describeTarget(match.key, queue);
+    },
+    startTriage(): CallHelperTaskNavResult {
+      const queue = deps.getQueue();
+      const s = store();
+      s.publishQueue(queue);
+      const first = s.startTriage(queue);
+      if (!first) return { ok: false, reason: "empty" };
+      deps.ensureTasksPanelOpen();
+      return describeTarget(first.key, queue);
+    },
+    nextTask(): CallHelperTaskNavResult {
+      const queue = deps.getQueue();
+      const s = store();
+      s.publishQueue(queue);
+      const next = s.nextInTriage(queue);
+      if (!next) return { ok: false, reason: "empty" };
+      deps.ensureTasksPanelOpen();
+      return describeTarget(next.key, queue);
+    },
+    skipTask(): CallHelperTaskNavResult {
+      const queue = deps.getQueue();
+      const s = store();
+      s.publishQueue(queue);
+      const next = s.skipCurrent(queue);
+      if (!next) return { ok: false, reason: "empty" };
+      deps.ensureTasksPanelOpen();
+      return describeTarget(next.key, queue);
+    },
+    appendCardNote(text: string): { readonly ok: boolean; readonly title?: string | null } {
+      const s = store();
+      const active = selectActiveTriageItem(s);
+      const ok = s.appendCardNote(null, text);
+      return { ok, title: active?.title ?? null };
+    },
+    activeTaskCard(): CallHelperActiveCard | null {
+      const s = store();
+      const item = selectActiveTriageItem(s);
+      if (!item) return null;
+      const pos = selectTriagePosition(s);
+      return {
+        key: item.key,
+        title: item.title,
+        ownerTitle: item.ownerTitle,
+        badge: triageBadge(item),
+        triageActive: s.triage.active,
+        position: pos?.position ?? null,
+        total: pos?.total ?? null,
+      };
+    },
+  };
 }
 
 type QuestionStepShell = Pick<
@@ -1287,6 +1456,28 @@ export const appCallHelperHost =
     /** A turn the helper sends for the user, with Screen sight's picture when it may go. */
     const runTurn = async (stop: boolean | undefined, turn: ScreenSightTurn) =>
       run(threadEnvironment.startTurn, await withScreenSight(turn, call.callId, stop === true));
+    const taskNav = createCallHelperTaskNav({
+      getQueue: () => {
+        const stored = useDesignAreaStore.getState().queue;
+        if (stored.length > 0) return stored;
+        const active = readLoadedWorkflowDecisionCardsSnapshot(environmentId);
+        if (active.length === 0) return [];
+        const blocks = blockingCounts(readThreadShells());
+        return buildTriageQueue({
+          workflowDecisions: { active },
+          cards: [],
+          notices: [],
+          nowMs: Date.now(),
+          blocking: (ref) => blocks.get(blockingKey(ref)) ?? 0,
+        });
+      },
+      ensureTasksPanelOpen: () => {
+        if (typeof window !== "undefined" && window.location.pathname.startsWith("/tasks")) {
+          return;
+        }
+        useRightPanelStore.getState().open(readVoiceEverythingRef() ?? callRef, "tasks");
+      },
+    });
     return {
       async start({ title, text }) {
         const defaults = newThreadDefaults(environmentId, readThreadShell(callRef) ?? null);
@@ -1403,6 +1594,7 @@ export const appCallHelperHost =
       open(threadId) {
         open(scopeThreadRef(environmentId, ThreadId.make(threadId)));
       },
+      ...taskNav,
       threads() {
         const projectId = readThreadShell(callRef)?.projectId;
         return projectId
@@ -1441,7 +1633,14 @@ export const appCallHelperHost =
       },
       newsJudge: (title, focus) => appReadoutJudge(environmentId, title, focus),
       newsCue: (title, say) => cueReadout(call.callId, title, playSoftVoiceChime, say),
-      screen: () => screenNow(useScreenThreadStore.getState().current),
+      screen: () => {
+        const { current, activeSurface } = useScreenThreadStore.getState();
+        const base = screenNow(current);
+        if (!activeSurface) return base;
+        return base
+          ? { ...base, surface: activeSurface }
+          : { title: null, front: true, surface: activeSurface };
+      },
       screenHistory: () =>
         resolveVisitedThreads(
           readThreadVisits(),

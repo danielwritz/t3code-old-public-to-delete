@@ -12,9 +12,13 @@ import {
 } from "../voice-mode/voiceMessageFormat";
 import { useVoiceModeStore } from "../voice-mode/voiceModeStore";
 import {
+  clearActiveSurface,
+  formatActiveSurface,
+  isTasksPathname,
   nextScreenThreadState,
   screenThreadNote,
   screenThreadReport,
+  setActiveSurface,
   type ScreenThreadState,
   useScreenThreadStore,
   withScreenThreadNote,
@@ -132,6 +136,7 @@ describe("a typed message on a call", () => {
   afterEach(() => {
     useVoiceModeStore.getState().leaveAll();
     useScreenThreadStore.getState().setCurrent(null);
+    useScreenThreadStore.getState().setActiveSurface(null);
   });
 
   it("carries the call note and the screen note once each, and shows neither", () => {
@@ -156,6 +161,64 @@ describe("a typed message on a call", () => {
     useScreenThreadStore.getState().setCurrent(shownThread("thread-b", "Beta"));
     expect(withLiveCallNote(call.threadRef.environmentId, call.threadRef.threadId, "Hi")).toBe(
       "Hi",
+    );
+  });
+});
+
+describe("activeSurface store and formatting", () => {
+  afterEach(() => {
+    clearActiveSurface();
+    useScreenThreadStore.getState().setCurrent(null);
+  });
+
+  it("publishes and clears Tasks and Design Area surfaces selectively by kind", () => {
+    expect(useScreenThreadStore.getState().activeSurface).toBeNull();
+
+    setActiveSurface({ kind: "tasks" });
+    expect(useScreenThreadStore.getState().activeSurface).toEqual({ kind: "tasks" });
+
+    // Clearing design-area must not erase an active tasks surface.
+    clearActiveSurface("design-area");
+    expect(useScreenThreadStore.getState().activeSurface).toEqual({ kind: "tasks" });
+
+    // Publishing a Design Area card replaces tasks; clearing tasks must not erase it.
+    setActiveSurface({
+      kind: "design-area",
+      cardKey: "env-1\u0000run-1\u0000pick-lamp",
+      cardTitle: "Porch Lamp Finish",
+      ownerTitle: "Garden Plan",
+      activeView: "Before / After",
+    });
+    clearActiveSurface("tasks");
+    expect(useScreenThreadStore.getState().activeSurface?.kind).toBe("design-area");
+
+    clearActiveSurface("design-area");
+    expect(useScreenThreadStore.getState().activeSurface).toBeNull();
+  });
+
+  it("matches only /tasks routes and formats clean labels without leaking raw keys", () => {
+    expect(isTasksPathname("/tasks")).toBe(true);
+    expect(isTasksPathname("/tasks/triage")).toBe(true);
+    expect(isTasksPathname("/tasks-archive")).toBe(false);
+    expect(isTasksPathname("/")).toBe(false);
+    expect(isTasksPathname(null)).toBe(false);
+
+    expect(formatActiveSurface({ kind: "tasks" })).toBe("Tasks");
+    expect(
+      formatActiveSurface({
+        kind: "design-area",
+        cardKey: "env-1\u0000run-1\u0000pick-lamp",
+        cardTitle: 'Porch "Lamp" [Mockup]',
+        ownerTitle: "Garden Plan",
+        activeView: "Overview",
+      }),
+    ).toBe('Design Area: "Porch Lamp Mockup" (from "Garden Plan", view: Overview)');
+
+    const tasksNote = screenThreadNote({ kind: "none", since: at, visible: true }, call, {
+      kind: "tasks",
+    });
+    expect(tasksNote).toBe(
+      '[On screen: Tasks in T3 Code. The call stays on "Alpha" (thread_id thread-a).]',
     );
   });
 });

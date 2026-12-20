@@ -132,21 +132,22 @@ export function tickerStep(current: number, target: number, dtMs: number): numbe
   return current + Math.max(-step, Math.min(step, diff));
 }
 
-/** Caption's CSS left (inside the cluster) and width, centred under the speaking orb. */
+/** Caption's CSS left (inside the cluster) and width, centred under the speaking orb and clamped inside unobstructed bounds. */
 export function captionPlacement(input: {
   readonly orbCenterX: number;
   readonly clusterLeft: number;
   readonly viewportWidth: number;
   readonly maxWidthPx?: number;
+  readonly bounds?: { readonly left: number; readonly right: number };
 }): { readonly left: number; readonly width: number } {
-  const width = Math.min(
-    input.maxWidthPx ?? VOICE_CAPTION_EXPORT.maxWidthPx,
-    input.viewportWidth - CAPTION_EDGE_PX * 2,
+  const minLeft = Math.max(CAPTION_EDGE_PX, Math.round(input.bounds?.left ?? CAPTION_EDGE_PX));
+  const maxRight = Math.min(
+    input.viewportWidth - CAPTION_EDGE_PX,
+    Math.round(input.bounds?.right ?? input.viewportWidth - CAPTION_EDGE_PX),
   );
-  const center = Math.max(
-    CAPTION_EDGE_PX + width / 2,
-    Math.min(input.viewportWidth - CAPTION_EDGE_PX - width / 2, input.orbCenterX),
-  );
+  const available = Math.max(80, maxRight - minLeft);
+  const width = Math.min(input.maxWidthPx ?? VOICE_CAPTION_EXPORT.maxWidthPx, available);
+  const center = Math.max(minLeft + width / 2, Math.min(maxRight - width / 2, input.orbCenterX));
   return { left: center - width / 2 - input.clusterLeft, width };
 }
 
@@ -170,6 +171,8 @@ export type VoiceCaptionSlot =
       readonly mode: "bottom-dock";
       readonly bottomPx: number;
       readonly centerX?: number | null;
+      readonly boundsLeftPx?: number;
+      readonly boundsRightPx?: number;
     };
 
 /**
@@ -208,6 +211,8 @@ export function placeVoiceCaption(input: {
   readonly viewportWidth?: number;
   readonly bottomPx?: number;
   readonly centerX?: number | null;
+  readonly boundsLeftPx?: number;
+  readonly boundsRightPx?: number;
 }): VoiceCaptionSlot {
   if (input.placement === "above") {
     return input.compact ? { mode: "inline" } : { mode: "below-orb" };
@@ -216,6 +221,8 @@ export function placeVoiceCaption(input: {
     mode: "bottom-dock",
     bottomPx: input.bottomPx ?? BOTTOM_DOCK_MIN_PX,
     ...(input.centerX != null ? { centerX: input.centerX } : {}),
+    ...(input.boundsLeftPx !== undefined ? { boundsLeftPx: input.boundsLeftPx } : {}),
+    ...(input.boundsRightPx !== undefined ? { boundsRightPx: input.boundsRightPx } : {}),
   };
   if (
     input.designAreaOpen ||

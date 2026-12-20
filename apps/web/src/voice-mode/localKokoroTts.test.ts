@@ -154,6 +154,28 @@ describe("synthesizeLocalKokoroWav", () => {
     expect(calls[0]!.init?.signal?.aborted).toBe(true);
   });
 
+  it("cancels an open response body when aborted mid-stream without leaking rejections", async () => {
+    const abort = new AbortController();
+    let canceled = false;
+    const responseReady = Promise.withResolvers<void>();
+    const body = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        canceled = true;
+      },
+    });
+    const { fetch } = recordingFetch(async () => {
+      responseReady.resolve();
+      return new Response(body, { status: 200, headers: { "content-type": "audio/wav" } });
+    });
+    const wav = synthesizeLocalKokoroWav({ text: "Rain Chart", fetch, signal: abort.signal });
+    await responseReady.promise;
+    await Promise.resolve();
+    abort.abort(new DOMException("Prep yielded", "AbortError"));
+    await expect(wav).rejects.toMatchObject({ name: "AbortError" });
+    expect(canceled || body.locked).toBe(true);
+  });
+
   it.each(["fetch", "body"])(
     "bounds a stalled %s even when the reader ignores abort",
     async (part) => {

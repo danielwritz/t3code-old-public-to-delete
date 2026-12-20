@@ -19,6 +19,8 @@ export type VoiceCaptureMode = "hands-free" | "push-to-talk";
 export type VoiceTtsProvider = "auto" | "local" | "elevenlabs" | "system";
 export type VoiceVadSensitivity = "low" | "normal" | "high";
 export type VoiceReplyStyle = "brief" | "normal" | "off";
+export type VoiceTriageOrder = "leverage" | "quick-wins" | "oldest";
+export type VoiceMicPausedReason = "typing" | null;
 
 export type VoiceThreadPhase =
   | "listening"
@@ -96,6 +98,14 @@ export interface VoiceModeSettings {
   readonly fastHelperVoice: string;
   /** Saves call sound, words and timings in this window's own storage on this PC (#47). */
   readonly recordCalls: boolean;
+  /** Web Audio loudness normalization and gentle dynamics compression for spoken replies. */
+  readonly voiceLoudnessBoost: boolean;
+  /** Adjusts end-of-speech silence timing (0.9–1.45 s) for complete vs trailing thoughts. */
+  readonly adaptiveEndpointing: boolean;
+  /** Auto-pauses the voice mic while typing or dictating with Wispr Flow in a card/note input. */
+  readonly autoPauseForTyping: boolean;
+  /** Default ordering for the Tasks triage queue. */
+  readonly triageDefaultOrder: VoiceTriageOrder;
   /** One thread's own colour or shape, over the thread default. */
   readonly perThreadOrb: Readonly<Record<string, VoiceOrbAppearanceOverride>>;
 }
@@ -257,6 +267,8 @@ export interface VoiceModeState {
   /** 0 deep/warm … 1 bright/crisp: the tone of the user's voice, for the orb's bars. */
   readonly micTone: number;
   readonly micError: string | null;
+  /** Set when the voice mic is temporarily paused so typing or Wispr Flow never double-captures. */
+  readonly micPausedReason: VoiceMicPausedReason;
   readonly liveTranscript: string;
   readonly liveTranscriptTentative: string;
   readonly speakingThreadKey: string | null;
@@ -347,6 +359,7 @@ export interface VoiceModeState {
       >
     >,
   ) => void;
+  setMicPausedReason: (reason: VoiceMicPausedReason) => void;
   setSpeakingState: (
     patch: Partial<
       Pick<
@@ -425,6 +438,10 @@ export const DEFAULT_VOICE_MODE_SETTINGS: VoiceModeSettings = {
   localVoiceControlEnabled: true,
   fastHelperVoice: "",
   recordCalls: false,
+  voiceLoudnessBoost: true,
+  adaptiveEndpointing: true,
+  autoPauseForTyping: true,
+  triageDefaultOrder: "leverage",
 };
 
 function clampSpeed(value: unknown): number {
@@ -474,6 +491,12 @@ function sanitizeSettings(raw: unknown): VoiceModeSettings {
       : obj.conciseVoiceHint === false
         ? "off"
         : DEFAULT_VOICE_MODE_SETTINGS.replyStyle;
+  const triageDefaultOrder: VoiceTriageOrder =
+    obj.triageDefaultOrder === "leverage" ||
+    obj.triageDefaultOrder === "quick-wins" ||
+    obj.triageDefaultOrder === "oldest"
+      ? obj.triageDefaultOrder
+      : DEFAULT_VOICE_MODE_SETTINGS.triageDefaultOrder;
 
   const perThreadVoice: Record<string, VoiceThreadVoiceAssignment> = {};
   if (obj.perThreadVoice && typeof obj.perThreadVoice === "object") {
@@ -538,6 +561,19 @@ function sanitizeSettings(raw: unknown): VoiceModeSettings {
     localVoiceControlEnabled: obj.localVoiceControlEnabled !== false,
     fastHelperVoice: typeof obj.fastHelperVoice === "string" ? obj.fastHelperVoice : "",
     recordCalls: obj.recordCalls === true,
+    voiceLoudnessBoost:
+      typeof obj.voiceLoudnessBoost === "boolean"
+        ? obj.voiceLoudnessBoost
+        : DEFAULT_VOICE_MODE_SETTINGS.voiceLoudnessBoost,
+    adaptiveEndpointing:
+      typeof obj.adaptiveEndpointing === "boolean"
+        ? obj.adaptiveEndpointing
+        : DEFAULT_VOICE_MODE_SETTINGS.adaptiveEndpointing,
+    autoPauseForTyping:
+      typeof obj.autoPauseForTyping === "boolean"
+        ? obj.autoPauseForTyping
+        : DEFAULT_VOICE_MODE_SETTINGS.autoPauseForTyping,
+    triageDefaultOrder,
     perThreadVoice,
     threadOrbPalette:
       obj.threadOrbPalette === "auto" || isVoiceOrbPalette(obj.threadOrbPalette)
@@ -607,6 +643,7 @@ function createInitialRuntimeState() {
     micLevel: 0,
     micTone: 0.5,
     micError: null as string | null,
+    micPausedReason: null as VoiceMicPausedReason,
     liveTranscript: "",
     liveTranscriptTentative: "",
     speakingThreadKey: null as string | null,
@@ -747,6 +784,7 @@ export const useVoiceModeStore = create<VoiceModeState>((set, get) => ({
               micPhase: "idle" as const,
               micLevel: 0,
               micError: null,
+              micPausedReason: null,
               liveTranscript: "",
               liveTranscriptTentative: "",
               pttActive: false,
@@ -982,6 +1020,13 @@ export const useVoiceModeStore = create<VoiceModeState>((set, get) => ({
     });
   },
 
+  setMicPausedReason: (reason) => {
+    const normalized: VoiceMicPausedReason = reason === "typing" ? "typing" : null;
+    set((state) =>
+      state.micPausedReason === normalized ? state : { micPausedReason: normalized },
+    );
+  },
+
   setSpeakingState: (patch) => {
     set((state) => {
       let changed = false;
@@ -1169,6 +1214,13 @@ export const useVoiceModeStore = create<VoiceModeState>((set, get) => ({
     nextHelperActionCueId = 0;
     clearScreenSightCaptureTimer();
     clearAllHelperActionCueTimers();
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage?.removeItem("t3code:voice-dock-placement:v1");
+      }
+    } catch {
+      // Ignore unavailable storage in non-browser tests.
+    }
     set(() => ({
       settings: DEFAULT_VOICE_MODE_SETTINGS,
       ...createInitialRuntimeState(),

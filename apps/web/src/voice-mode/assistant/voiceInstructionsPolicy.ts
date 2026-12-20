@@ -423,6 +423,102 @@ export function openThreadTarget(
   return name.length > 0 ? { name, partOfTitle } : null;
 }
 
+export type TriageSnoozePreset = "1h" | "tomorrow" | "later" | "indefinite";
+
+export type VoiceTriageIntent =
+  | { readonly kind: "open-tasks" }
+  | { readonly kind: "start-triage" }
+  | { readonly kind: "next-task" }
+  | { readonly kind: "prev-task" }
+  | { readonly kind: "skip-task" }
+  | { readonly kind: "snooze-task"; readonly preset: TriageSnoozePreset }
+  | { readonly kind: "open-proof" };
+
+const TRIAGE_PREFIX =
+  /^(?:(?:ok|okay|alright|hey|please|just|can you|could you|would you|will you|let's|lets|i want to|i'd like to|i wanna) )*/;
+const TRIAGE_SUFFIX = /(?: (?:please|now|right now|for me|thanks|thank you))*$/;
+const TRIAGE_MULTI_SENTENCE = /[.!?;|]\s*\S/;
+const TRIAGE_MULTI_CLAUSE =
+  /\b(?:and|but|then|because|while|after|before|unless|if|when|also|plus|except|or)\b/;
+const TRIAGE_NOT_A_REQUEST =
+  /^(?:(?:ok|okay|so|and|please) )*(?:(?:tell me|show me|explain) (?:how|why|when|what|whether)|i'll|i will|i'm going to|i was going to|i told|remind me|we could|i might|i may|i think|i should|maybe|we'll|we should)\b|\b(?:no|nope|nah)$/;
+const TRIAGE_QUESTION_WORD =
+  /^(?:(?:ok|okay|hey) )*(?:what|what's|whats|why|when|where|who|which|how|is|are|am|was|were|do|does|did|should|shall|have|has)\b/;
+const TRIAGE_NEGATED =
+  /\b(?:don't|dont|do not|never|not|cannot|can't|won't|no need to|without|no more)\b/;
+
+const triagePattern = (body: string) =>
+  new RegExp(`${TRIAGE_PREFIX.source}(?:${body})${TRIAGE_SUFFIX.source}`);
+
+const TRIAGE_OPEN_TASKS = triagePattern(
+  "(?:open(?: up)?|show(?: me)?|go to|take me to|bring up|pull up|view) (?:(?:my|the) )?(?:tasks(?: (?:rail|panel|list|view|page))?|task list)",
+);
+const TRIAGE_START_TRIAGE = triagePattern(
+  "walk(?: me)? through (?:(?:my|the) )?tasks|(?:(?:open|show(?: me)?|take me to|go to|start(?: with)?) )?(?:the )?(?:highest|top|first) priority task|(?:start|begin) (?:(?:task|guided) )?triage|triage (?:(?:my|the) )?tasks|go through (?:(?:my|the) )?tasks",
+);
+const TRIAGE_NEXT_TASK = triagePattern(
+  "(?:(?:go to|move to|show(?: me)?|open) )?(?:the )?(?:next (?:task|one|card|item|approval|request|pending(?: (?:task|approval|request))?)|first (?:approval|request|pending(?: (?:task|approval|request))?))",
+);
+const TRIAGE_PREV_TASK = triagePattern(
+  "(?:(?:go(?: back)? to|back to|move(?: back)? to|show(?: me)?|open) )?(?:the )?(?:(?:previous|prior|last) (?:task|card|approval)|(?:previous|prior) one)",
+);
+const TRIAGE_SKIP_TASK = triagePattern(
+  "skip(?: (?:this|that|it|this one|that one|this task|that task|the task|this card|card|task))?(?: for now)?|pass(?: on (?:this|this one|that|it))?(?: for now)?",
+);
+const SNOOZE_OBJ =
+  "(?: (?:this|that|it|this one|that one|this task|that task|this card|card|task))?";
+const TRIAGE_SNOOZE_1H = triagePattern(
+  `snooze${SNOOZE_OBJ} (?:for )?(?:an|1|one) hour|snooze${SNOOZE_OBJ} (?:for )?60 minutes`,
+);
+const TRIAGE_SNOOZE_TOMORROW = triagePattern(
+  `snooze${SNOOZE_OBJ} (?:until|til|till|to|for) tomorrow(?: morning)?`,
+);
+const TRIAGE_SNOOZE_INDEFINITE = triagePattern(
+  `snooze${SNOOZE_OBJ} (?:indefinitely|forever|until i ask)`,
+);
+const TRIAGE_SNOOZE_LATER = triagePattern(`snooze${SNOOZE_OBJ}(?: (?:for )?later)?`);
+const TRIAGE_OPEN_PROOF = triagePattern(
+  "(?:open(?: up)?|show(?: me)?|go to|bring up|pull up|view) (?:the )?(?:design area|proof|before and after)",
+);
+
+/**
+ * Deterministic zero-LLM classifier for instant local navigation and guided triage commands.
+ * Strict guards reject holds, negations, questions, corrections, and multi-clause utterances so
+ * anything nuanced passes straight through to Call Helper.
+ */
+export function classifyTriageIntent(utterance: string): VoiceTriageIntent | null {
+  const trimmed = utterance.trim();
+  if (trimmed.length === 0 || isHoldOrUnfinished(trimmed)) return null;
+  if (TRIAGE_MULTI_SENTENCE.test(trimmed)) return null;
+  const text = normalize(trimmed);
+  if (
+    text.length === 0 ||
+    TRIAGE_NEGATED.test(text) ||
+    CANCELLED.test(text) ||
+    TRIAGE_NOT_A_REQUEST.test(text) ||
+    CAPABILITY.test(text) ||
+    CORRECTION.test(text) ||
+    TRIAGE_QUESTION_WORD.test(text)
+  ) {
+    return null;
+  }
+  const clauseCheck = text.replace(/\bbefore and after\b/g, "comparison");
+  if (TRIAGE_MULTI_CLAUSE.test(clauseCheck)) return null;
+  if (classifyUtteranceMood(trimmed) !== "command") return null;
+
+  if (TRIAGE_OPEN_TASKS.test(text)) return { kind: "open-tasks" };
+  if (TRIAGE_START_TRIAGE.test(text)) return { kind: "start-triage" };
+  if (TRIAGE_NEXT_TASK.test(text)) return { kind: "next-task" };
+  if (TRIAGE_PREV_TASK.test(text)) return { kind: "prev-task" };
+  if (TRIAGE_SKIP_TASK.test(text)) return { kind: "skip-task" };
+  if (TRIAGE_SNOOZE_1H.test(text)) return { kind: "snooze-task", preset: "1h" };
+  if (TRIAGE_SNOOZE_TOMORROW.test(text)) return { kind: "snooze-task", preset: "tomorrow" };
+  if (TRIAGE_SNOOZE_INDEFINITE.test(text)) return { kind: "snooze-task", preset: "indefinite" };
+  if (TRIAGE_SNOOZE_LATER.test(text)) return { kind: "snooze-task", preset: "later" };
+  if (TRIAGE_OPEN_PROOF.test(text)) return { kind: "open-proof" };
+  return null;
+}
+
 export interface VoiceControlPort {
   readonly apply: (control: VoiceCallControl) => void;
 }

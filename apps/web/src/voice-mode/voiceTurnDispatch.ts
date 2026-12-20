@@ -44,6 +44,7 @@ import {
 import { currentScreenThreadNote, withScreenThreadNote } from "../screenThread/screenThreadState";
 import { withScreenSightStartTurn } from "./screenSight/screenSightApp";
 import { noteVoiceSentMessage, traceHandoff, traceWindowAction } from "./recording/evaluation";
+import { runVoiceTriageBySpeech, type TriageVoiceActions } from "./voiceCallIntents";
 import { directAudioPromptForStyle, voiceTextHintForStyle } from "./voiceMessageFormat";
 import type { CapturedVoiceUtterance } from "./voiceMicCapture";
 import type { VoiceInputMode, VoiceReplyStyle, VoiceWordsHandled } from "./voiceModeStore";
@@ -100,6 +101,14 @@ export interface VoiceDispatchContext {
   readonly handoffContext?: (transcript: string) => string | null;
   /** A spoken "move this call…": true when the app acted on it, so no thread gets the words. */
   readonly moveCall?: (transcript: string) => boolean;
+  /** Instant zero-LLM local navigation and guided triage actions (`true` = handled locally). */
+  readonly triageActions?: TriageVoiceActions;
+  /**
+   * Whether local triage speech commands may intercept this call. Defaults to `true` only when a
+   * Call Helper / fast conversation (`converse`) is active on this call so ordinary thread calls
+   * never swallow replies like "skip it" or "okay, next one".
+   */
+  readonly triageAllowed?: boolean;
   /** A spoken "take me to / open <thread>": true when the app opened it or asked which one. */
   readonly openThread?: (transcript: string) => boolean;
   /**
@@ -462,7 +471,15 @@ export async function dispatchVoiceUtterance(
   context.onStatus?.(transcribed.text);
   // Nothing was sent, so no call waits for a reply.
   const moved = context.moveCall?.(transcribed.text) ? "moved the call" : null;
-  const acted = moved ?? (context.openThread?.(transcribed.text) ? "opened a thread" : null);
+  const allowLocalTriage = context.triageAllowed ?? context.converse !== undefined;
+  const triage =
+    !moved && allowLocalTriage && context.triageActions
+      ? runVoiceTriageBySpeech(transcribed.text, context.triageActions)
+      : null;
+  const acted =
+    moved ??
+    (triage ? `triage:${triage}` : null) ??
+    (context.openThread?.(transcribed.text) ? "opened a thread" : null);
   if (acted) {
     traceWindowAction(acted);
     return null;

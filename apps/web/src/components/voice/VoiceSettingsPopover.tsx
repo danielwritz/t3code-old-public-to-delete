@@ -9,8 +9,8 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { useGT } from "gt-react";
-import { KeyRoundIcon, PlayIcon, SlidersHorizontalIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { KeyRoundIcon, PlayIcon, RefreshCwIcon, SlidersHorizontalIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
@@ -23,10 +23,15 @@ import {
   type VoiceCaptureMode,
   type VoiceInputMode,
   type VoiceReplyStyle,
+  type VoiceTriageOrder,
   type VoiceTtsProvider,
   type VoiceVadSensitivity,
 } from "../../voice-mode/voiceModeStore";
-import { KOKORO_VOICES, probeLocalKokoroTts } from "../../voice-mode/localKokoroTts";
+import {
+  KOKORO_VOICES,
+  probeLocalKokoroTts,
+  type LocalKokoroStatus,
+} from "../../voice-mode/localKokoroTts";
 import {
   supportsCallHelper,
   supportsFastConversation,
@@ -51,6 +56,10 @@ export function VoiceSettingsPopover(props: {
   readonly activeThreadTitle: string | null;
   readonly directAudioSupported: boolean;
   readonly directAudioLabel: string | null;
+  /** Optional probe override for deterministic tests without mocking modules. */
+  readonly probeKokoro?: (options?: {
+    readonly signal?: AbortSignal;
+  }) => Promise<LocalKokoroStatus>;
 }) {
   const gt = useGT();
   const silencePresets = [
@@ -71,8 +80,41 @@ export function VoiceSettingsPopover(props: {
     readonly data: SpeechSynthesisCatalog;
   } | null>(null);
   const [systemVoices, setSystemVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [kokoroAvailable, setKokoroAvailable] = useState(false);
+  const [kokoroStatus, setKokoroStatus] = useState<LocalKokoroStatus>({
+    available: false,
+    loading: false,
+  });
+  const [kokoroProbing, setKokoroProbing] = useState(false);
+  const [kokoroProbedOnce, setKokoroProbedOnce] = useState(false);
+  const kokoroProbeAbortRef = useRef<AbortController | null>(null);
   const readAloudProvider = useClientSettings((s) => s.readAloud.provider);
+  const kokoroAvailable = kokoroStatus.available;
+  const probeKokoroFn = props.probeKokoro ?? probeLocalKokoroTts;
+
+  const handleReprobeKokoro = () => {
+    kokoroProbeAbortRef.current?.abort();
+    const abort = new AbortController();
+    kokoroProbeAbortRef.current = abort;
+    setKokoroProbing(true);
+    void probeKokoroFn({ signal: abort.signal }).then(
+      (status) => {
+        if (abort.signal.aborted) return;
+        setKokoroStatus(status);
+        setKokoroProbedOnce(true);
+        setKokoroProbing(false);
+        voiceNarrationQueue.setEnvironmentCapabilities({
+          localKokoroAvailable: status.available,
+        });
+      },
+      () => {
+        if (abort.signal.aborted) return;
+        setKokoroStatus({ available: false, loading: false });
+        setKokoroProbedOnce(true);
+        setKokoroProbing(false);
+        voiceNarrationQueue.setEnvironmentCapabilities({ localKokoroAvailable: false });
+      },
+    );
+  };
 
   const environment = useEnvironment(props.environmentId);
   const serverConfig = useServerConfigs().get(props.environmentId);
@@ -116,15 +158,37 @@ export function VoiceSettingsPopover(props: {
   // Ask the local voice server whether free Kokoro is ready each time the popover opens.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- probes the local Kokoro voice server while the settings popover is open
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      kokoroProbeAbortRef.current?.abort();
+      kokoroProbeAbortRef.current = null;
+      return;
+    }
+    kokoroProbeAbortRef.current?.abort();
     const abort = new AbortController();
-    void probeLocalKokoroTts({ signal: abort.signal }).then((status) => {
-      if (abort.signal.aborted) return;
-      setKokoroAvailable(status.available);
-      voiceNarrationQueue.setEnvironmentCapabilities({ localKokoroAvailable: status.available });
-    });
-    return () => abort.abort();
-  }, [open]);
+    kokoroProbeAbortRef.current = abort;
+    void probeKokoroFn({ signal: abort.signal }).then(
+      (status) => {
+        if (abort.signal.aborted) return;
+        setKokoroStatus(status);
+        setKokoroProbedOnce(true);
+        setKokoroProbing(false);
+        voiceNarrationQueue.setEnvironmentCapabilities({
+          localKokoroAvailable: status.available,
+        });
+      },
+      () => {
+        if (abort.signal.aborted) return;
+        setKokoroStatus({ available: false, loading: false });
+        setKokoroProbedOnce(true);
+        setKokoroProbing(false);
+        voiceNarrationQueue.setEnvironmentCapabilities({ localKokoroAvailable: false });
+      },
+    );
+    return () => {
+      abort.abort();
+      if (kokoroProbeAbortRef.current === abort) kokoroProbeAbortRef.current = null;
+    };
+  }, [open, probeKokoroFn]);
 
   // Check ElevenLabs key presence when popover opens.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches stock T3 speech key status while settings popover is open
@@ -220,6 +284,36 @@ export function VoiceSettingsPopover(props: {
     normal: gt`Normal (short paragraph)`,
     off: gt`Off (full replies)`,
   };
+  const triageOrderLabels: Record<VoiceTriageOrder, string> = {
+    leverage: gt`Leverage (highest impact)`,
+    "quick-wins": gt`Quick wins (fastest first)`,
+    oldest: gt`Oldest waiting first`,
+  };
+  const hasInstalledLocalModel =
+    effectiveCatalogProvider === "local" &&
+    catalog.models.some((model) => model.install?.state === "installed");
+  const liveTtsEngine: {
+    readonly id: "kokoro" | "elevenlabs" | "local-tts" | "system";
+    readonly label: string;
+    readonly variant: "success" | "info" | "warning";
+  } = kokoroActive
+    ? { id: "kokoro", label: gt`Kokoro Local`, variant: "success" }
+    : settings.ttsProvider === "elevenlabs" ||
+        (settings.ttsProvider === "auto" &&
+          (readAloudProvider === "elevenlabs" ||
+            (elevenLabsConfigured === true && readAloudProvider !== "local")))
+      ? { id: "elevenlabs", label: gt`ElevenLabs`, variant: "info" }
+      : hasInstalledLocalModel
+        ? { id: "local-tts", label: gt`Local TTS`, variant: "success" }
+        : { id: "system", label: gt`System Voice`, variant: "warning" };
+  const kokoroReadyButBypassed = kokoroAvailable && !kokoroActive;
+  const ttsStatusNote = kokoroStatus.loading
+    ? gt`Kokoro Local is warming up on your GPU. Re-check in a moment.`
+    : kokoroReadyButBypassed
+      ? gt`Kokoro Local is ready, but current voice settings bypass it.`
+      : kokoroProbedOnce && !kokoroAvailable && liveTtsEngine.id === "system"
+        ? gt`Kokoro Local (:8879) not reached. Using System Voice.`
+        : null;
   const silenceLabel =
     silencePresets.find((preset) => preset.ms === settings.silenceMs)?.label ??
     `${(settings.silenceMs / 1000).toFixed(2)}s`;
@@ -286,6 +380,112 @@ export function VoiceSettingsPopover(props: {
                 </Button>
               ) : null}
             </div>
+
+            {/* Voice Speed & Clarity */}
+            <div
+              data-voice-speed-clarity=""
+              className="grid gap-2.5 rounded-md border border-border/60 bg-muted/25 p-2.5"
+            >
+              <span className="font-semibold text-foreground">{gt`Voice speed & clarity`}</span>
+
+              {/* Live TTS engine status + 1-click re-probe */}
+              <div className="grid gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="text-muted-foreground">{gt`Active voice`}</span>
+                    <Badge
+                      variant={liveTtsEngine.variant}
+                      size="sm"
+                      data-voice-tts-status={liveTtsEngine.id}
+                      {...(kokoroActive ? { "data-voice-kokoro-badge": "" } : {})}
+                    >
+                      {liveTtsEngine.label}
+                    </Badge>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {kokoroReadyButBypassed ? (
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="outline"
+                        data-voice-use-kokoro=""
+                        onClick={() =>
+                          updateSettings({ ttsProvider: "local", ttsModel: "", ttsVoice: "" })
+                        }
+                      >
+                        {gt`Use Kokoro`}
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="micro"
+                      variant="ghost-muted"
+                      aria-label={gt`Re-check local Kokoro voice`}
+                      data-voice-tts-reprobe=""
+                      disabled={kokoroProbing}
+                      onClick={handleReprobeKokoro}
+                    >
+                      <RefreshCwIcon
+                        aria-hidden
+                        className={`size-2.5${kokoroProbing ? " animate-spin" : ""}`}
+                      />
+                      {kokoroProbing ? gt`Checking…` : gt`Re-check`}
+                    </Button>
+                  </div>
+                </div>
+                {ttsStatusNote ? (
+                  <p data-voice-tts-status-note="" className="leading-snug text-muted-foreground">
+                    {ttsStatusNote}
+                  </p>
+                ) : null}
+              </div>
+
+              <ToggleRow
+                label={gt`Voice loudness boost`}
+                description={gt`Keeps speech clear and even over game or browser sound`}
+                checked={settings.voiceLoudnessBoost}
+                onCheckedChange={(checked) => updateSettings({ voiceLoudnessBoost: checked })}
+              />
+
+              <ToggleRow
+                label={gt`Adaptive pause timing`}
+                description={gt`Sends short commands faster (0.9 s) and waits longer mid-thought`}
+                checked={settings.adaptiveEndpointing}
+                onCheckedChange={(checked) => updateSettings({ adaptiveEndpointing: checked })}
+              />
+
+              <ToggleRow
+                label={gt`Auto-pause while typing / Wispr Flow`}
+                description={gt`Pauses voice mic while typing or dictating in a card note`}
+                checked={settings.autoPauseForTyping}
+                onCheckedChange={(checked) => updateSettings({ autoPauseForTyping: checked })}
+              />
+
+              <div className="grid gap-1">
+                <span className="text-muted-foreground">{gt`Tasks triage order`}</span>
+                <Select
+                  value={settings.triageDefaultOrder}
+                  onValueChange={(value) => {
+                    if (value) updateSettings({ triageDefaultOrder: value as VoiceTriageOrder });
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    aria-label={gt`Tasks triage order`}
+                    data-voice-triage-order=""
+                  >
+                    <SelectValue>{triageOrderLabels[settings.triageDefaultOrder]}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="leverage">{triageOrderLabels.leverage}</SelectItem>
+                    <SelectItem value="quick-wins">{triageOrderLabels["quick-wins"]}</SelectItem>
+                    <SelectItem value="oldest">{triageOrderLabels.oldest}</SelectItem>
+                  </SelectPopup>
+                </Select>
+              </div>
+            </div>
+
+            <Separator />
 
             {/* Voice input route */}
             <div className="grid gap-1.5">
@@ -404,7 +604,7 @@ export function VoiceSettingsPopover(props: {
                 <span className="flex min-w-0 items-center gap-1.5">
                   <span className="font-medium text-foreground">{gt`Narration voice`}</span>
                   {kokoroActive ? (
-                    <Badge variant="success" size="sm" data-voice-kokoro-badge>
+                    <Badge variant="success" size="sm">
                       {gt`Local Kokoro (free)`}
                     </Badge>
                   ) : null}

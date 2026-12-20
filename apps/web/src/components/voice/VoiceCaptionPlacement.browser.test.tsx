@@ -8,6 +8,7 @@ import { page } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { useVoiceModeStore } from "../../voice-mode/voiceModeStore";
 import { GlobalVoiceDock } from "./GlobalVoiceDock";
+import { VOICE_DOCK_STORAGE_KEY } from "./voiceOrbPlacement";
 
 const envId = "env-garden" as EnvironmentId;
 const lampRef = scopeThreadRef(envId, "thread-porch-lamp" as ThreadId);
@@ -15,9 +16,11 @@ const lampKey = scopedThreadKey(lampRef);
 
 function useCleanVoiceStore(): Disposable {
   useVoiceModeStore.getState().resetAllForTests();
+  localStorage.removeItem(VOICE_DOCK_STORAGE_KEY);
   return {
     [Symbol.dispose]() {
       useVoiceModeStore.getState().resetAllForTests();
+      localStorage.removeItem(VOICE_DOCK_STORAGE_KEY);
     },
   };
 }
@@ -76,6 +79,7 @@ describe("Voice Orb caption placement over Design Area, footer, and composer", (
     ]) {
       await page.viewport(vp.width, vp.height);
       useVoiceModeStore.getState().resetAllForTests();
+      localStorage.removeItem(VOICE_DOCK_STORAGE_KEY);
       await act(async () => {
         const store = useVoiceModeStore.getState();
         store.joinThread({ threadRef: lampRef, title: "Porch Lamp Plan" });

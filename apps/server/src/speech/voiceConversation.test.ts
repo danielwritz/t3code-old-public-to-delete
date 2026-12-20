@@ -10,8 +10,10 @@ import * as TextGenerationOperations from "@t3tools/provider-core/server/textGen
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
@@ -143,6 +145,9 @@ describe("parseVoiceReply", () => {
 interface FakeSessions {
   readonly events: Array<string>;
   failNext: boolean;
+  failAfterFirstDelta?: boolean;
+  hangNext?: boolean;
+  readonly streamChunks?: ReadonlyArray<string>;
   readonly models?: Array<string>;
   readonly frames?: Array<number>;
 }
@@ -157,14 +162,29 @@ function fakeTextGeneration(fake: FakeSessions) {
     openVoiceSession: ({ instructions, modelSelection, scope }) =>
       Effect.gen(function* () {
         const id = ++opened;
+        let alive = true;
         fake.events.push(`open ${id} ${instructions}`);
         fake.models?.push(modelSelection.model);
         yield* Scope.addFinalizer(
           scope,
-          Effect.sync(() => fake.events.push(`close ${id}`)),
+          Effect.sync(() => {
+            alive = false;
+            fake.events.push(`close ${id}`);
+          }),
         );
         const reply = (message: string) =>
           Effect.suspend(() => {
+            if (fake.hangNext) {
+              fake.hangNext = false;
+              return Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    alive = false;
+                    fake.events.push(`interrupt ${id}`);
+                  }),
+                ),
+              );
+            }
             if (fake.failNext) {
               fake.failNext = false;
               return Effect.fail(
@@ -174,11 +194,60 @@ function fakeTextGeneration(fake: FakeSessions) {
             const words = /<utterance>\n(.*)\n<\/utterance>/.exec(message)?.[1] ?? "";
             return Effect.succeed({ text: `session ${id}: ${words}`, usage: undefined });
           });
-        if (!fake.frames) return { reply };
-        return new ClaudeVoiceSession(reply, (message, images) => {
-          fake.frames?.push(images.length);
-          return reply(message);
-        });
+        const replyStream: ClaudeVoiceSession["replyStream"] = (message, onDelta) =>
+          Effect.gen(function* () {
+            if (fake.hangNext) {
+              fake.hangNext = false;
+              yield* onDelta("partial ");
+              return yield* Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    alive = false;
+                    fake.events.push(`interrupt ${id}`);
+                  }),
+                ),
+              );
+            }
+            if (fake.failNext) {
+              fake.failNext = false;
+              return yield* new TextGenerationError({
+                operation: "openVoiceSession",
+                detail: "died",
+              });
+            }
+            if (fake.failAfterFirstDelta) {
+              fake.failAfterFirstDelta = false;
+              yield* onDelta("Porch ");
+              return yield* new TextGenerationError({
+                operation: "openVoiceSession",
+                detail: "mid-stream-cut",
+              });
+            }
+            const chunks = fake.streamChunks ?? ["session ", `${id}: `, "streamed"];
+            for (const chunk of chunks) {
+              yield* onDelta(chunk);
+            }
+            const words = /<utterance>\n(.*)\n<\/utterance>/.exec(message)?.[1] ?? "";
+            return { text: `session ${id}: ${words}`, usage: undefined };
+          });
+        if (!fake.frames && !fake.streamChunks && !fake.failAfterFirstDelta && !fake.hangNext) {
+          return { reply };
+        }
+        return new ClaudeVoiceSession(
+          reply,
+          (message, images) => {
+            fake.frames?.push(images.length);
+            return reply(message);
+          },
+          {
+            replyStream,
+            replyStreamWithImages: (message, images, onDelta) => {
+              fake.frames?.push(images.length);
+              return replyStream(message, onDelta);
+            },
+            isAlive: () => alive,
+          },
+        );
       }),
   });
 }
@@ -349,6 +418,140 @@ describe("VoiceConversation", () => {
         [claude("available")],
       );
       expect(fake.models).toEqual([VOICE_CALL_HELPER_MODEL, "claude-haiku-5-5"]);
+    }),
+  );
+
+  it.effect(
+    "streams deltas and final result, retries rejected images before delta, and never retries after a delta",
+    () =>
+      Effect.gen(function* () {
+        const frames: number[] = [];
+        const fake: FakeSessions = {
+          events: [],
+          failNext: false,
+          frames,
+          streamChunks: ['{open "Porch Lamp"} ', "Opening ", "Porch Lamp."],
+        };
+        const image = {
+          mimeType: "image/png" as const,
+          dataBase64:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        };
+        yield* withVoiceConversation(
+          fake,
+          (voice) =>
+            Effect.gen(function* () {
+              yield* voice.session({
+                sessionId: "porch",
+                instructions: "call porch",
+                helper: "call",
+              });
+              const firstEvents = yield* Stream.runCollect(
+                voice.converseStream({
+                  ...turn("porch", "Open Porch Lamp"),
+                  helper: "call",
+                  images: [image],
+                }),
+              );
+              expect([...firstEvents]).toEqual([
+                { type: "delta", text: '{open "Porch Lamp"} ' },
+                { type: "delta", text: "Opening " },
+                { type: "delta", text: "Porch Lamp." },
+                {
+                  type: "done",
+                  result: {
+                    speech: "",
+                    action: "none",
+                    hold: false,
+                    text: "session 1: Open Porch Lamp",
+                    usage: null,
+                    warm: true,
+                  },
+                },
+              ]);
+              expect(frames).toEqual([1]);
+
+              // Failure BEFORE any delta retries once on a fresh text-only session.
+              fake.failNext = true;
+              const retryEvents = yield* Stream.runCollect(
+                voice.converseStream({
+                  ...turn("porch", "Check Garden Fence"),
+                  helper: "call",
+                  images: [image],
+                }),
+              );
+              expect([...retryEvents].at(-1)).toMatchObject({
+                type: "done",
+                result: { text: "session 2: Check Garden Fence", warm: false },
+              });
+
+              // Failure AFTER a delta does not retry (avoids concatenating two replies).
+              fake.failAfterFirstDelta = true;
+              const cutEvents = yield* Stream.runCollect(
+                voice.converseStream({
+                  ...turn("porch", "Rain Chart"),
+                  helper: "call",
+                }),
+              );
+              expect([...cutEvents]).toEqual([
+                { type: "delta", text: "Porch " },
+                { type: "error", detail: "mid-stream-cut" },
+              ]);
+            }),
+          [claude("available")],
+        );
+      }),
+  );
+
+  it.effect("recovers warmly after a client cancel/barge-in without poisoning the next turn", () =>
+    Effect.gen(function* () {
+      const fake: FakeSessions = {
+        events: [],
+        failNext: false,
+        hangNext: true,
+        streamChunks: ["Garden ", "Fence."],
+      };
+      yield* withVoiceConversation(
+        fake,
+        (voice) =>
+          Effect.gen(function* () {
+            yield* voice.session({
+              sessionId: "garden",
+              instructions: "call garden",
+              helper: "call",
+            });
+            const fiber = yield* Stream.runCollect(
+              voice.converseStream({
+                ...turn("garden", "Tell me about the fence"),
+                helper: "call",
+              }),
+            ).pipe(Effect.forkChild);
+            // Let the stream start and hit the hanging turn, then simulate barge-in cancel.
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
+            yield* Fiber.interrupt(fiber);
+            // Let the background re-warm fiber finish before the next utterance arrives.
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
+            const nextEvents = yield* Stream.runCollect(
+              voice.converseStream({
+                ...turn("garden", "Check Porch Lamp"),
+                helper: "call",
+              }),
+            );
+            expect([...nextEvents].at(-1)).toMatchObject({
+              type: "done",
+              result: { text: "session 2: Check Porch Lamp", warm: true },
+            });
+            expect(fake.events).toEqual([
+              "open 1 call garden",
+              "interrupt 1",
+              "close 1",
+              "open 2 call garden",
+            ]);
+          }),
+        [claude("available")],
+      );
     }),
   );
 });

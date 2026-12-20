@@ -729,4 +729,170 @@ describe("screen sight bridge v2", () => {
       status: "offline",
     });
   });
+
+  it("populates burst, still, captureMode, and liveState for explicit_ask and ambient_still tiers", async () => {
+    for (const tier of ["explicit_ask", "ambient_still"] as const) {
+      const { fetch } = workingV2Bridge(() =>
+        json({
+          ok: true,
+          allowed: true,
+          hasRef: true,
+          refId: "ss_porch_still_1",
+          helperLine: '[Screen Sight ref ss_porch_still_1 | "Porch Lamp"]',
+          captureMode: "ambient_still",
+          privacyGuardsPassed: true,
+          stillAssetFilename: "kf_01_peak.jpg",
+          liveState: {
+            callId: "env-garden:thread-lamps",
+            generation: 3,
+            state: "ambient",
+            pausedReason: null,
+          },
+          ref: {
+            refId: "ss_porch_still_1",
+            callId: "env-garden:thread-lamps",
+            createdAtIso: "2026-12-19T12:00:00.000Z",
+            triggerTier: tier,
+            captureMode: "ambient_still",
+            utterance: { generation: 3, revision: 2 },
+            keyframes: [{ role: "peak", filename: "kf_01_peak.jpg", tRelMs: 0 }],
+          },
+        }),
+      );
+      const bridge = createScreenSightBridge({ fetch });
+      // Revision advanced from 2 -> 5 on the browser, same generation 3 still matches.
+      const preview = await bridge.commitRef({
+        mode: "helper_preview",
+        callId: "env-garden:thread-lamps",
+        generation: 3,
+        revision: 5,
+        refId: null,
+        finalTranscript: "look at this",
+        includeKeyframesBase64: false,
+        maxKeyframes: 0,
+      });
+      expect(preview?.captureMode).toBe("ambient_still");
+      expect(preview?.privacyGuardsPassed).toBe(true);
+      expect(preview?.still).toEqual({
+        refId: "ss_porch_still_1",
+        filename: "kf_01_peak.jpg",
+      });
+      expect(preview?.liveState).toEqual({
+        callId: "env-garden:thread-lamps",
+        generation: 3,
+        state: "ambient",
+        pausedReason: null,
+      });
+      expect(preview?.burst?.captureMode).toBe("ambient_still");
+      expect(preview?.burst?.stillAssetFilename).toBe("kf_01_peak.jpg");
+    }
+  });
+
+  it("drops burst/still on failed privacy guards, paused/stale liveState, or unsafe still filenames", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { privacyGuardsPassed: false },
+      {
+        liveState: {
+          callId: "env-garden:thread-lamps",
+          generation: 3,
+          state: "paused_private",
+          pausedReason: "Password field focused",
+        },
+      },
+      {
+        liveState: {
+          callId: "env-garden:thread-lamps",
+          generation: 2,
+          state: "ambient",
+          pausedReason: null,
+        },
+      },
+      {
+        liveState: {
+          callId: "env-garden:other-call",
+          generation: 3,
+          state: "ambient",
+          pausedReason: null,
+        },
+      },
+    ];
+    for (const override of cases) {
+      const { fetch } = workingV2Bridge(() =>
+        json({
+          ok: true,
+          allowed: true,
+          hasRef: true,
+          refId: "ss_porch_guard_1",
+          helperLine: '[Screen Sight ref ss_porch_guard_1 | "Porch Lamp"]',
+          captureMode: "ambient_still",
+          privacyGuardsPassed: true,
+          stillAssetFilename: "kf_01_peak.jpg",
+          liveState: {
+            callId: "env-garden:thread-lamps",
+            generation: 3,
+            state: "ambient",
+            pausedReason: null,
+          },
+          ref: {
+            refId: "ss_porch_guard_1",
+            callId: "env-garden:thread-lamps",
+            createdAtIso: "2026-12-19T12:00:00.000Z",
+            triggerTier: "ambient_still",
+            utterance: { generation: 3, revision: 2 },
+            keyframes: [{ role: "peak", filename: "kf_01_peak.jpg", tRelMs: 0 }],
+          },
+          ...override,
+        }),
+      );
+      const bridge = createScreenSightBridge({ fetch });
+      const preview = await bridge.commitRef({
+        mode: "helper_preview",
+        callId: "env-garden:thread-lamps",
+        generation: 3,
+        revision: 2,
+        refId: null,
+        finalTranscript: "look at this",
+        includeKeyframesBase64: false,
+        maxKeyframes: 0,
+      });
+      expect(preview?.burst).toBeUndefined();
+      expect(preview?.still).toBeUndefined();
+    }
+
+    // Unsafe stillAssetFilename is stripped even when burst itself is valid.
+    const { fetch } = workingV2Bridge(() =>
+      json({
+        ok: true,
+        allowed: true,
+        hasRef: true,
+        refId: "ss_porch_unsafe_still",
+        helperLine: '[Screen Sight ref ss_porch_unsafe_still | "Porch Lamp"]',
+        captureMode: "ambient_still",
+        privacyGuardsPassed: true,
+        stillAssetFilename: "../secret.jpg",
+        ref: {
+          refId: "ss_porch_unsafe_still",
+          callId: "env-garden:thread-lamps",
+          createdAtIso: "2026-12-19T12:00:00.000Z",
+          triggerTier: "explicit_ask",
+          utterance: { generation: 3, revision: 2 },
+          keyframes: [{ role: "peak", filename: "kf_01_peak.jpg", tRelMs: 0 }],
+        },
+      }),
+    );
+    const bridge = createScreenSightBridge({ fetch });
+    const preview = await bridge.commitRef({
+      mode: "helper_preview",
+      callId: "env-garden:thread-lamps",
+      generation: 3,
+      revision: 2,
+      refId: null,
+      finalTranscript: "look at this",
+      includeKeyframesBase64: false,
+      maxKeyframes: 0,
+    });
+    expect(preview?.burst?.refId).toBe("ss_porch_unsafe_still");
+    expect(preview?.still).toBeUndefined();
+    expect(preview?.burst?.stillAssetFilename).toBeUndefined();
+  });
 });

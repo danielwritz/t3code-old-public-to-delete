@@ -86,16 +86,18 @@ function fakePorts() {
 /** Each line "plays" until the runtime aborts it or the test calls `finish`. */
 function fakeSpeaker() {
   const spoken: Array<readonly [string, string]> = [];
+  const lanes: Array<readonly [string, string, string | undefined]> = [];
   const playing: Array<{ readonly resolve: () => void; readonly progress?: (n: number) => void }> =
     [];
   const failures = { next: false };
   const speaker: VoiceSpeakerPort = {
-    speak: (callId, text, signal, progress) => {
+    speak: (callId, text, signal, progress, priority) => {
       if (failures.next) {
         failures.next = false;
         return Promise.reject(new Error("tts down"));
       }
       spoken.push([callId, text]);
+      lanes.push([callId, text, priority]);
       return new Promise((resolve) => {
         playing.push({ resolve, ...(progress ? { progress } : {}) });
         signal.addEventListener("abort", () => resolve());
@@ -113,7 +115,7 @@ function fakeSpeaker() {
       .then(() => undefined);
   };
   const progress = (chars: number) => playing.at(-1)?.progress?.(chars);
-  return { speaker, spoken, said, failures, finish, progress };
+  return { speaker, spoken, lanes, said, failures, finish, progress };
 }
 
 function setup(model: VoiceConversationModel = syntheticModel) {
@@ -528,5 +530,52 @@ describe("createVoiceCallRuntime reference cases", () => {
     expect(t.port.submitted).toHaveLength(0);
     expect(t.runtime.memory("b")?.transcript).toEqual([]);
     expect(t.speech.said("a")).toHaveLength(1);
+  });
+
+  it("passes explicit TTS priority lanes for direct replies, requested readouts, and unprompted announcements", async () => {
+    const model: VoiceConversationModel = {
+      respond: async ({ utterance }) => {
+        if (utterance.includes("readout")) {
+          return {
+            speech: "Porch Lamp checklist is clear.",
+            intent: null,
+            priority: "requested_readout",
+          };
+        }
+        return {
+          speech: "Checking Garden Fence now.",
+          intent: { action: { kind: "status", threadId: "garden-fence" }, reference: "named" },
+        };
+      },
+    };
+    const t = setup(model);
+    t.runtime.openCall(origin("a"));
+    t.runtime.openCall(origin("b"));
+
+    // 1. Direct reply -> helper_reply; receipt of requested lookup -> requested_readout.
+    await t.say("Check Garden Fence");
+    t.port.emit("a", {
+      requestId: t.port.at(0).request.requestId,
+      callId: "a",
+      state: "complete",
+      summary: "Posts set",
+    });
+
+    // 2. Model-tagged {read R#} readout -> requested_readout.
+    await t.say("Give me the readout");
+
+    // 3. Unprompted <news> announce -> worker_summary (preserved even when held & flushed).
+    t.runtime.setFocusedCall("b");
+    t.runtime.announce("a", "Rain Chart finished updating.");
+    t.runtime.setFocusedCall("a");
+    t.runtime.announce("a", "Urgent alert on Porch Lamp.", "urgent_question");
+
+    expect(t.speech.lanes).toEqual([
+      ["a", "Checking Garden Fence now.", "helper_reply"],
+      ["a", "status of garden-fence: complete", "requested_readout"],
+      ["a", "Porch Lamp checklist is clear.", "requested_readout"],
+      ["a", "Rain Chart finished updating.", "worker_summary"],
+      ["a", "Urgent alert on Porch Lamp.", "urgent_question"],
+    ]);
   });
 });

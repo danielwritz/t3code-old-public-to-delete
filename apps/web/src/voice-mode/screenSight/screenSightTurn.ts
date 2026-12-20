@@ -444,6 +444,9 @@ function looksPrivateBlock(reason: string): boolean {
   return /\b(?:password|private|sensitive|1password|bitwarden|keepass)\b/i.test(reason);
 }
 
+/** A Call Helper burst must be this fresh (either clock direction) to send its pixels. */
+export const SCREEN_SIGHT_VISION_FRESH_MS = 10_000;
+
 interface PendingV2Ref {
   readonly refId: string;
   readonly callId: string | null;
@@ -460,6 +463,10 @@ export function createScreenSightTurns(deps: ScreenSightTurnDeps) {
   const utteranceByCall = new Map<string, ScreenSightUtteranceRef>();
   const pendingRefs = new Map<string, PendingV2Ref>();
   let latestPendingRef: PendingV2Ref | null = null;
+  /** Refs whose pixels already went to Call Helper once; a retry never resends them. */
+  const visionSentRefs = new Set<string>();
+  /** Highest utterance generation whose pixels already went to Call Helper per call. */
+  const visionSentGenByCall = new Map<string, number>();
   /** One turn at a time, so the first eligible job in a breath is the one that gets the clip. */
   let queue: Promise<unknown> = Promise.resolve();
 
@@ -481,12 +488,15 @@ export function createScreenSightTurns(deps: ScreenSightTurnDeps) {
       utteranceByCall.clear();
       pendingRefs.clear();
       latestPendingRef = null;
+      visionSentRefs.clear();
+      visionSentGenByCall.clear();
       return;
     }
     utteranceByCall.delete(callId);
     if (latestUtterance?.callId === callId) latestUtterance = null;
     pendingRefs.delete(callId);
     if (latestPendingRef?.callId === callId) latestPendingRef = null;
+    visionSentGenByCall.delete(callId);
   };
 
   const peekPendingRef = (callId?: string): PendingV2Ref | null => {
@@ -696,14 +706,13 @@ export function createScreenSightTurns(deps: ScreenSightTurnDeps) {
         burst: ScreenSightV2RefManifest,
         turn: ScreenSightUtteranceRef,
         current: () => boolean,
-      ) => void,
+      ) => boolean | void,
     ): Promise<string | null> {
       if (!deps.enabled()) return null;
       noteAsk(utterance);
       if (deps.bridge.isV2?.() && deps.bridge.commitRef) {
         const utt = (callId ? utteranceByCall.get(callId) : undefined) ?? latestUtterance;
         const resolvedCallId = callId ?? utt?.callId ?? null;
-        const started = deps.now();
         const res = await withTimeout(
           deps.bridge
             .commitRef({
@@ -731,7 +740,11 @@ export function createScreenSightTurns(deps: ScreenSightTurnDeps) {
           if (resolvedCallId) pendingRefs.set(resolvedCallId, entry);
           latestPendingRef = entry;
           // A retry or a background update can get a cached ref for this generation.
-          // Leave it available to working threads, but never resend its pixels.
+          // Leave it available to working threads, but never resend its pixels. Freshness is a
+          // 10 s window rather than exact clock order so daemon/browser clock skew never drops a
+          // live burst; monotonic generation guards prevent replays and stale turns.
+          const createdMs = res.burst?.createdAtIso ? Date.parse(res.burst.createdAtIso) : NaN;
+          const lastSentGen = callId ? visionSentGenByCall.get(callId) : undefined;
           if (
             onBurst &&
             callId &&
@@ -739,11 +752,24 @@ export function createScreenSightTurns(deps: ScreenSightTurnDeps) {
             utterance.trim() &&
             !res.blockedReason &&
             res.burst?.refId === res.refId &&
-            res.burst.createdAtIso &&
-            Date.parse(res.burst.createdAtIso) >= started &&
-            Date.parse(res.burst.createdAtIso) <= deps.now()
+            Number.isFinite(createdMs) &&
+            Math.abs(deps.now() - createdMs) <= SCREEN_SIGHT_VISION_FRESH_MS &&
+            !visionSentRefs.has(res.refId) &&
+            (lastSentGen === undefined || utt.generation > lastSentGen)
           ) {
-            onBurst(res.burst, utt, () => utteranceByCall.get(callId) === utt);
+            const generation = utt.generation;
+            const accepted = onBurst(
+              res.burst,
+              utt,
+              () => utteranceByCall.get(callId)?.generation === generation,
+            );
+            if (accepted !== false) {
+              visionSentRefs.add(res.refId);
+              if (visionSentRefs.size > 32) {
+                visionSentRefs.delete(visionSentRefs.values().next().value as string);
+              }
+              visionSentGenByCall.set(callId, generation);
+            }
           }
           return sanitizeV2HelperLine(res.helperLine);
         }

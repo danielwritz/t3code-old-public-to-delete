@@ -543,6 +543,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--model",
         resolveClaudeCatalogApiModelId(catalog, selection),
         ...(effort ? ["--effort", effort] : []),

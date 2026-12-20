@@ -42,20 +42,57 @@ export function claudeResultUsage(
 }
 
 type Images = NonNullable<EnvironmentVoiceConverseRequest["images"]>;
+export type VoiceDeltaHandler = (delta: string) => Effect.Effect<void>;
 
-// Only this concrete session can take pixels. Generic provider sessions stay text-only.
+/** Extracts incremental text chunks from Claude CLI `--include-partial-messages` stream frames. */
+export function extractClaudeStreamDelta(message: Record<string, unknown>): string | undefined {
+  const event =
+    message.type === "stream_event" && Predicate.isObject(message.event) ? message.event : message;
+  if (event.type !== "content_block_delta" || !Predicate.isObject(event.delta)) {
+    return undefined;
+  }
+  if (event.delta.type !== "text_delta" || typeof event.delta.text !== "string") {
+    return undefined;
+  }
+  return event.delta.text.length > 0 ? event.delta.text : undefined;
+}
+
+// Only this concrete session can take pixels or stream incremental deltas. Generic provider
+// sessions stay text-only and buffered.
 export class ClaudeVoiceSession implements VoiceSession {
   readonly reply: VoiceSession["reply"];
   readonly replyWithImages:
     | ((message: string, images: Images) => ReturnType<VoiceSession["reply"]>)
     | undefined;
+  readonly replyStream: (
+    message: string,
+    onDelta: VoiceDeltaHandler,
+  ) => ReturnType<VoiceSession["reply"]>;
+  readonly replyStreamWithImages:
+    | ((
+        message: string,
+        images: Images,
+        onDelta: VoiceDeltaHandler,
+      ) => ReturnType<VoiceSession["reply"]>)
+    | undefined;
+  readonly isAlive: () => boolean;
 
   constructor(
     reply: VoiceSession["reply"],
     replyWithImages: ClaudeVoiceSession["replyWithImages"],
+    options?: {
+      readonly replyStream?: ClaudeVoiceSession["replyStream"];
+      readonly replyStreamWithImages?: ClaudeVoiceSession["replyStreamWithImages"];
+      readonly isAlive?: () => boolean;
+    },
   ) {
     this.reply = reply;
     this.replyWithImages = replyWithImages;
+    this.replyStream = options?.replyStream ?? ((message) => reply(message));
+    this.replyStreamWithImages =
+      options?.replyStreamWithImages ??
+      (replyWithImages ? (message, images) => replyWithImages(message, images) : undefined);
+    this.isAlive = options?.isAlive ?? (() => true);
   }
 }
 
@@ -85,10 +122,15 @@ function userLine(message: string, images?: Images) {
 const failure = (detail: string, cause?: unknown) =>
   new TextGenerationError({ operation: OPERATION, detail, ...(cause ? { cause } : {}) });
 
+type SessionEvent =
+  | { readonly kind: "delta"; readonly text: string }
+  | { readonly kind: "result"; readonly message: Record<string, unknown> };
+
 /**
  * Starts `command` (a `claude -p` stream-json session) in `scope`. Turns run one at a time and
- * each takes the next `result`. A failed, timed-out or interrupted turn ends the process, so a
- * late answer can never be read as the next turn's.
+ * each takes incremental `stream_event`/`content_block_delta` text chunks followed by the next
+ * `result`. A failed, timed-out or interrupted turn ends the process, so a late answer can never
+ * be read as the next turn's.
  */
 export const openClaudeVoiceSession = Effect.fn("openClaudeVoiceSession")(function* (input: {
   readonly command: string;
@@ -101,7 +143,7 @@ export const openClaudeVoiceSession = Effect.fn("openClaudeVoiceSession")(functi
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const lines = yield* Queue.unbounded<string, Cause.Done>();
-  const results = yield* Queue.unbounded<Record<string, unknown>, Cause.Done>();
+  const events = yield* Queue.unbounded<SessionEvent, Cause.Done>();
   const turns = yield* Semaphore.make(1);
   const command = ChildProcess.make(input.command, [...input.args], {
     cwd: input.cwd,
@@ -131,25 +173,41 @@ export const openClaudeVoiceSession = Effect.fn("openClaudeVoiceSession")(functi
 
   yield* child.stdout.pipe(
     Stream.pipeThroughChannel(Ndjson.decode({ ignoreEmptyLines: true })),
-    Stream.runForEach((message) =>
-      Predicate.isObject(message) && message.type === "result"
-        ? Queue.offer(results, message)
-        : Effect.void,
-    ),
+    Stream.runForEach((message) => {
+      if (!Predicate.isObject(message)) return Effect.void;
+      if (message.type === "result") {
+        return Queue.offer(events, { kind: "result", message });
+      }
+      const delta = extractClaudeStreamDelta(message);
+      return delta !== undefined
+        ? Queue.offer(events, { kind: "delta", text: delta })
+        : Effect.void;
+    }),
     Effect.ignore,
-    Effect.ensuring(Queue.end(results)),
+    Effect.ensuring(Queue.end(events)),
     Effect.forkIn(input.scope),
   );
   yield* child.stderr.pipe(Stream.runDrain, Effect.ignore, Effect.forkIn(input.scope));
 
   const turn = Effect.fn("ClaudeVoiceSession.turn")(
-    function* (message: string, images?: Images) {
+    function* (message: string, images?: Images, onDelta?: VoiceDeltaHandler) {
       if (ended) return yield* failure("The voice session has ended.");
       if (!(yield* Queue.offer(lines, userLine(message, images)))) {
         return yield* failure("The voice session has ended.");
       }
-      const result = yield* Queue.take(results).pipe(
-        Effect.mapError(() => failure("The voice session ended during a turn.")),
+      const waitForResult = Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(events).pipe(
+            Effect.mapError(() => failure("The voice session ended during a turn.")),
+          );
+          if (event.kind === "delta") {
+            if (onDelta) yield* onDelta(event.text);
+            continue;
+          }
+          return event.message;
+        }
+      });
+      const result = yield* waitForResult.pipe(
         Effect.timeoutOption(REPLY_TIMEOUT),
         Effect.flatMap(
           Option.match({
@@ -171,10 +229,16 @@ export const openClaudeVoiceSession = Effect.fn("openClaudeVoiceSession")(functi
     Effect.onInterrupt(() => end),
   );
 
+  const allowImages = directAnthropic(input.env) && directAnthropic(input.launchEnv ?? {});
   return new ClaudeVoiceSession(
     (message) => turns.withPermits(1)(turn(message)),
-    directAnthropic(input.env) && directAnthropic(input.launchEnv ?? {})
-      ? (message, images) => turns.withPermits(1)(turn(message, images))
-      : undefined,
+    allowImages ? (message, images) => turns.withPermits(1)(turn(message, images)) : undefined,
+    {
+      replyStream: (message, onDelta) => turns.withPermits(1)(turn(message, undefined, onDelta)),
+      replyStreamWithImages: allowImages
+        ? (message, images, onDelta) => turns.withPermits(1)(turn(message, images, onDelta))
+        : undefined,
+      isAlive: () => !ended,
+    },
   );
 });

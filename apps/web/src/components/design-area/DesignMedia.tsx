@@ -49,7 +49,16 @@ function KindIcon({ kind }: { kind: EvidenceKind }) {
 }
 
 /** Loads a file the card or the tool already shared, and plays or shows it. Never autoplays. */
-function SharedMedia({ evidence, thread }: { evidence: DesignEvidence; thread: ScopedThreadRef }) {
+function SharedMedia({
+  evidence,
+  thread,
+  imageFit = "contain",
+}: {
+  evidence: DesignEvidence;
+  thread: ScopedThreadRef;
+  /** `natural` shows a picture at its own pixel size, scrolled rather than shrunk, for Zoom. */
+  imageFit?: ImageFit;
+}) {
   const gt = useGT();
   const resource = resourceOf(evidence, thread);
   const state = useAssetUrlState(thread.environmentId, resource);
@@ -113,7 +122,12 @@ function SharedMedia({ evidence, thread }: { evidence: DesignEvidence; thread: S
         src={src}
         alt={label}
         draggable={false}
-        className="block max-h-[52vh] w-full rounded-lg bg-muted/40 object-contain"
+        data-design-image-fit={imageFit}
+        className={
+          imageFit === "natural"
+            ? "block h-auto w-auto max-w-none rounded-lg bg-muted/40"
+            : "block max-h-[52vh] w-full rounded-lg bg-muted/40 object-contain"
+        }
       />
     </a>
   ) : (
@@ -127,14 +141,18 @@ function SharedMedia({ evidence, thread }: { evidence: DesignEvidence; thread: S
   );
 }
 
+type ImageFit = "contain" | "natural";
+
 function EvidenceItem({
   evidence,
   thread,
   heading,
+  imageFit,
 }: {
   evidence: DesignEvidence;
   thread: ScopedThreadRef;
   heading?: string | undefined;
+  imageFit?: ImageFit | undefined;
 }) {
   const navigate = useNavigate();
   const [previewing, setPreviewing] = useState(false);
@@ -172,8 +190,106 @@ function EvidenceItem({
           </InlineButton>
         ) : null}
       </figcaption>
-      {loads && playable ? <SharedMedia evidence={evidence} thread={thread} /> : null}
+      {loads && playable ? (
+        imageFit === "natural" ? (
+          <div data-design-zoom-frame="" className="max-h-[70vh] overflow-auto rounded-lg">
+            <SharedMedia evidence={evidence} thread={thread} imageFit="natural" />
+          </div>
+        ) : (
+          <SharedMedia evidence={evidence} thread={thread} />
+        )
+      ) : null}
     </figure>
+  );
+}
+
+const PAIR_MODES = ["side", "flip", "zoom"] as const;
+type PairMode = (typeof PAIR_MODES)[number];
+
+/**
+ * A matched before/after pair. Two pictures get Side by side, Flip (one frame, swapped in place)
+ * and Zoom (own pixel size, scrolled). Clips and sounds stay side by side with native seeking.
+ * Every mode keeps the whole frame: nothing is cropped.
+ */
+function PairCompare({
+  pair,
+  thread,
+  narrow,
+}: {
+  pair: readonly [DesignEvidence, DesignEvidence];
+  thread: ScopedThreadRef;
+  narrow: boolean;
+}) {
+  const gt = useGT();
+  const [mode, setMode] = useState<PairMode>("side");
+  const [showAfter, setShowAfter] = useState(true);
+  const [before, after] = pair;
+  const pictures = before.kind === "image" && after.kind === "image";
+  const shownMode: PairMode = pictures ? mode : "side";
+  const labels: Record<PairMode, string> = {
+    side: gt`Side by side`,
+    flip: gt`Flip Before / After`,
+    zoom: gt`Zoom`,
+  };
+  return (
+    <div data-design-evidence-pair="" data-pair-mode={shownMode} className="flex flex-col gap-2">
+      {pictures ? (
+        <div
+          role="group"
+          aria-label={gt`Compare before and after`}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {PAIR_MODES.map((each) => (
+            <Button
+              key={each}
+              size="xs"
+              variant={shownMode === each ? "secondary" : "ghost-muted"}
+              aria-pressed={shownMode === each}
+              data-design-pair-mode={each}
+              onClick={() => setMode(each)}
+            >
+              {labels[each]}
+            </Button>
+          ))}
+          {shownMode === "flip" ? (
+            <>
+              <span className="flex-1" />
+              <Button
+                size="xs"
+                variant="outline"
+                data-design-pair-flip=""
+                onClick={() => setShowAfter((current) => !current)}
+              >
+                {showAfter ? <T>Show before</T> : <T>Show after</T>}
+              </Button>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+      {shownMode === "flip" ? (
+        <EvidenceItem
+          key={showAfter ? "after" : "before"}
+          evidence={showAfter ? after : before}
+          thread={thread}
+          heading={showAfter ? gt`After` : gt`Before`}
+        />
+      ) : (
+        <div className={cn("grid gap-3", !narrow && "grid-cols-2")}>
+          <EvidenceItem
+            evidence={before}
+            thread={thread}
+            heading={gt`Before`}
+            imageFit={shownMode === "zoom" ? "natural" : "contain"}
+          />
+          <EvidenceItem
+            evidence={after}
+            thread={thread}
+            heading={gt`After`}
+            imageFit={shownMode === "zoom" ? "natural" : "contain"}
+          />
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -208,12 +324,7 @@ export function DesignEvidenceBlock({
           ))}
         </div>
       ) : null}
-      {view.pair ? (
-        <div data-design-evidence-pair="" className={cn("grid gap-3", !narrow && "grid-cols-2")}>
-          <EvidenceItem evidence={view.pair[0]} thread={thread} heading={gt`Before`} />
-          <EvidenceItem evidence={view.pair[1]} thread={thread} heading={gt`After`} />
-        </div>
-      ) : null}
+      {view.pair ? <PairCompare pair={view.pair} thread={thread} narrow={narrow} /> : null}
       {view.more.length > 0 ? (
         <div className="flex flex-col gap-2">
           {shown > 0 ? (

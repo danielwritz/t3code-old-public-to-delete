@@ -9,10 +9,10 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { describe, expect } from "vite-plus/test";
 
-import { openClaudeVoiceSession } from "./ClaudeVoiceSession.ts";
+import { extractClaudeStreamDelta, openClaudeVoiceSession } from "./ClaudeVoiceSession.ts";
 
-// Answers each stream-json user line like `claude -p --input-format stream-json` does, and
-// exits when stdin closes. "slow" holds the answer back; "die" exits mid-turn.
+// Answers each stream-json user line like `claude -p --input-format stream-json --include-partial-messages`
+// does, and exits when stdin closes. "slow" holds the answer back; "die" exits mid-turn.
 const FAKE_CLAUDE = `
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -26,12 +26,27 @@ input.on("line", (line) => {
   const n = ++turn;
   log("turn " + n);
   if (content === "die") process.exit(1);
+  const full = Array.isArray(content) ? JSON.stringify(content) : "answer " + n + ": " + content;
   const answer = () => {
     process.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\\n");
+    if (content === "stream-porch" || Array.isArray(content)) {
+      process.stdout.write(JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "ignored" } },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Porch " } },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Lamp." } },
+      }) + "\\n");
+    }
     process.stdout.write(JSON.stringify({
       type: "result",
       is_error: false,
-      result: Array.isArray(content) ? JSON.stringify(content) : "answer " + n + ": " + content,
+      result: full,
       usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 5 },
       total_cost_usd: 0.0001,
     }) + "\\n");
@@ -136,7 +151,84 @@ describe("openClaudeVoiceSession", () => {
       const { session, scope } = yield* withSession;
       const error = yield* Effect.flip(session.reply("die"));
       expect(error.detail).toBe("The voice session ended during a turn.");
+      expect(session.isAlive()).toBe(false);
       yield* Scope.close(scope, Exit.void);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.live("streams text_delta chunks in order while keeping the warm session alive", () =>
+    Effect.gen(function* () {
+      const { session, scope, log } = yield* withSession;
+      const deltas: string[] = [];
+      const first = yield* session.replyStream("stream-porch", (delta) =>
+        Effect.sync(() => {
+          deltas.push(delta);
+        }),
+      );
+      expect(deltas).toEqual(["Porch ", "Lamp."]);
+      expect(first.text).toBe("answer 1: stream-porch");
+      expect(first.usage?.outputTokens).toBe(2);
+      expect(session.isAlive()).toBe(true);
+
+      // Streaming with images still writes Anthropic image blocks and emits deltas.
+      const imageDeltas: string[] = [];
+      const data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const visual = yield* session.replyStreamWithImages!(
+        "Garden Fence",
+        [{ mimeType: "image/png", dataBase64: data }],
+        (delta) =>
+          Effect.sync(() => {
+            imageDeltas.push(delta);
+          }),
+      );
+      expect(imageDeltas).toEqual(["Porch ", "Lamp."]);
+      expect(JSON.parse(visual.text)).toEqual([
+        { type: "image", source: { type: "base64", media_type: "image/png", data } },
+        { type: "text", text: "Garden Fence" },
+      ]);
+      yield* Scope.close(scope, Exit.void);
+      expect(yield* log).toEqual(["start", "turn 1", "turn 2", "exit"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("extractClaudeStreamDelta", () => {
+  it("extracts wrapped and direct text_delta chunks and ignores other frames", () => {
+    expect(
+      extractClaudeStreamDelta({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Rain Chart" },
+        },
+      }),
+    ).toBe("Rain Chart");
+    expect(
+      extractClaudeStreamDelta({
+        type: "content_block_delta",
+        delta: { type: "text_delta", text: " ready." },
+      }),
+    ).toBe(" ready.");
+    expect(
+      extractClaudeStreamDelta({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "thinking_delta", thinking: "internal" },
+        },
+      }),
+    ).toBeUndefined();
+    expect(
+      extractClaudeStreamDelta({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "" },
+        },
+      }),
+    ).toBeUndefined();
+    expect(extractClaudeStreamDelta({ type: "assistant", message: {} })).toBeUndefined();
+  });
 });

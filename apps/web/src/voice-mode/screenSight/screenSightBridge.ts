@@ -69,7 +69,27 @@ export type ScreenSightTriggerTier =
   | "tier0_local"
   | "tier1_jev"
   | "v1_mark"
-  | "explicit_ask";
+  | "explicit_ask"
+  | "ambient_still";
+
+/** How the daemon captured a committed ref: one crisp still, or a 24 FPS motion burst. */
+export type ScreenSightV2CaptureMode = "ambient_still" | "motion_burst";
+
+/** Tiers whose fresh ref may give Call Helper pixels for this exact spoken turn. */
+const VISION_TRIGGER_TIERS = new Set<string>([
+  "tier0_local",
+  "tier1_jev",
+  "explicit_ask",
+  "ambient_still",
+]);
+
+/** The daemon's live session, snapshotted when it answered commit-ref (no `/v2/debug` round trip). */
+export interface ScreenSightV2LiveState {
+  readonly callId: string | null;
+  readonly generation: number | null;
+  readonly state: ScreenSightV2State;
+  readonly pausedReason: string | null;
+}
 
 export type ScreenSightV2ControlAction = "pause" | "resume" | "stop" | "panic_stop";
 
@@ -151,6 +171,12 @@ export interface ScreenSightV2CommitRefResponse {
   readonly keyframesBase64: ReadonlyArray<ScreenSightV2KeyframeBase64>;
   /** Only a burst for this exact helper preview may supply visual input. */
   readonly burst?: ScreenSightV2RefManifest;
+  /** The single best JPEG of that same ref (ambient still, or the burst's peak frame). */
+  readonly still?: { readonly refId: string; readonly filename: string };
+  /** Daemons from before the still-vs-motion gate omit these. */
+  readonly captureMode?: ScreenSightV2CaptureMode | null;
+  readonly privacyGuardsPassed?: boolean;
+  readonly liveState?: ScreenSightV2LiveState | null;
 }
 
 export interface ScreenSightV2DebugResponse {
@@ -248,6 +274,16 @@ export interface ScreenSightV2RefManifest {
     readonly status: ScreenSightV2ClipMp4Status;
     readonly bytes: number | null;
   } | null;
+  /** Commit-ref previews only: how this ref was captured (absent on older daemons). */
+  readonly captureMode?: ScreenSightV2CaptureMode;
+  /** Commit-ref previews only: the single best keyframe for Call Helper vision. */
+  readonly stillAssetFilename?: string;
+  /** Commit-ref previews only: daemon session snapshot used to gate frame reads without /debug. */
+  readonly liveState?: ScreenSightV2LiveState | null;
+  /** Optional JEV classifier latency (ms) and scores when returned by commit-ref. */
+  readonly jevMs?: number | null;
+  readonly refersToScreen?: number | null;
+  readonly needsMotionBurst?: number | null;
 }
 
 export type ScreenSightV2RefResult =
@@ -368,7 +404,39 @@ const TRIGGER_TIERS = new Set<ScreenSightTriggerTier>([
   "tier1_jev",
   "v1_mark",
   "explicit_ask",
+  "ambient_still",
 ]);
+
+function readCaptureMode(value: unknown): ScreenSightV2CaptureMode | null {
+  return value === "ambient_still" || value === "motion_burst" ? value : null;
+}
+
+function readLiveState(raw: unknown): ScreenSightV2LiveState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const live = raw as Record<string, unknown>;
+  const generation = num(live.generation);
+  return {
+    callId: text(live.callId, 160) || null,
+    generation: generation === null ? null : Math.max(0, Math.floor(generation)),
+    state: readV2State(live.state),
+    pausedReason: text(live.pausedReason, 240) || null,
+  };
+}
+
+/** A live state that still allows pixels for this call and spoken generation. */
+export function screenSightLiveStateAllows(
+  live: ScreenSightV2LiveState | null | undefined,
+  turn: { readonly callId: string | null; readonly generation: number | null },
+): boolean {
+  // Older daemons answer commit-ref only while the session is live, so absence is not a veto.
+  if (live === undefined || live === null) return true;
+  return (
+    live.callId === turn.callId &&
+    (live.generation === null || turn.generation === null || live.generation === turn.generation) &&
+    !live.pausedReason &&
+    (live.state === "ambient" || live.state === "burst")
+  );
+}
 
 function readTriggerTier(value: unknown): ScreenSightTriggerTier {
   return typeof value === "string" && TRIGGER_TIERS.has(value as ScreenSightTriggerTier)
@@ -551,22 +619,62 @@ function readV2CommitRef(
   const rawRef =
     data.ref && typeof data.ref === "object" ? (data.ref as Record<string, unknown>) : null;
   const utterance = rawRef?.utterance;
-  const burst =
+  const captureMode = hasRef ? readCaptureMode(data.captureMode ?? rawRef?.captureMode) : null;
+  const liveState = "liveState" in data ? readLiveState(data.liveState) : undefined;
+  // Daemons that send the flag must say the guards passed; older daemons never mint otherwise.
+  const guardsPassed = data.privacyGuardsPassed === undefined || data.privacyGuardsPassed === true;
+  const tier = typeof rawRef?.triggerTier === "string" ? rawRef.triggerTier : "";
+  // Match on the monotonic utterance generation only: a later revision of the same spoken turn
+  // still owns its burst, and a new generation never inherits an older one.
+  const burstManifest =
+    hasRef &&
+    guardsPassed &&
     preview?.callId &&
     rawRef &&
     rawRef.refId === data.refId &&
     rawRef.callId === preview.callId &&
-    (rawRef.triggerTier === "tier0_local" || rawRef.triggerTier === "tier1_jev") &&
+    (VISION_TRIGGER_TIERS.has(tier) || captureMode !== null) &&
     utterance &&
     typeof utterance === "object" &&
     "generation" in utterance &&
     utterance.generation === preview.generation &&
-    "revision" in utterance &&
-    utterance.revision === preview.revision
+    screenSightLiveStateAllows(liveState, preview)
       ? readV2RefManifest(rawRef, "")
       : null;
+  const stillName = text(data.stillAssetFilename, 80);
+  const stillFile = burstManifest && SAFE_KEYFRAME_ASSET_RE.test(stillName) ? stillName : null;
+  const rawJevScores =
+    data.jevScores && typeof data.jevScores === "object"
+      ? (data.jevScores as Record<string, unknown>)
+      : rawRef?.jevScores && typeof rawRef.jevScores === "object"
+        ? (rawRef.jevScores as Record<string, unknown>)
+        : null;
+  const jevMs = num(data.jevMs ?? rawRef?.jevMs);
+  const refersToScreen = num(
+    rawJevScores?.refersToScreen ?? rawJevScores?.refers_to_screen_now ?? data.refersToScreen,
+  );
+  const needsMotionBurst = num(
+    rawJevScores?.needsMotionBurst ?? rawJevScores?.needs_motion_burst ?? data.needsMotionBurst,
+  );
+  const burst: ScreenSightV2RefManifest | null = burstManifest
+    ? {
+        ...burstManifest,
+        ...(captureMode ? { captureMode } : {}),
+        ...(stillFile ? { stillAssetFilename: stillFile } : {}),
+        ...(liveState !== undefined ? { liveState } : {}),
+        ...(jevMs !== null ? { jevMs } : {}),
+        ...(refersToScreen !== null ? { refersToScreen } : {}),
+        ...(needsMotionBurst !== null ? { needsMotionBurst } : {}),
+      }
+    : null;
   return {
     ...(burst ? { burst } : {}),
+    ...(burst && stillFile ? { still: { refId: burst.refId, filename: stillFile } } : {}),
+    ...(hasRef && captureMode ? { captureMode } : {}),
+    ...(typeof data.privacyGuardsPassed === "boolean"
+      ? { privacyGuardsPassed: data.privacyGuardsPassed }
+      : {}),
+    ...(liveState !== undefined ? { liveState } : {}),
     ok: data.ok === true,
     allowed: true,
     forbidden: false,

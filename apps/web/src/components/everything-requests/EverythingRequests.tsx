@@ -9,6 +9,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
 import {
+  createEnvironmentRpcSubscriptionAtomFamily,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -25,18 +26,33 @@ import {
 } from "@t3tools/client-runtime/state/thread-requests";
 import {
   AuthOrchestrationOperateScope,
+  WS_METHODS,
   type EnvironmentId,
   type RuntimeRequestId,
   type ScopedThreadRef,
+  type UiNavigateEvent,
 } from "@t3tools/contracts";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { useNavigate } from "@tanstack/react-router";
+import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 import { msg, part, plural, T, useGT, useMessages } from "gt-react";
-import { ChevronRightIcon, ClockIcon } from "lucide-react";
-import { use, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  PlayIcon,
+  SkipForwardIcon,
+} from "lucide-react";
+import { use, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useComposerDraftStore } from "~/composerDraftStore";
+import { connectionAtomRuntime } from "~/connection/runtime";
+import {
+  selectActiveTriageItem,
+  selectTriagePosition,
+  useDesignAreaStore,
+} from "~/designAreaStore";
 import { cn } from "~/lib/utils";
 import { useThreadActions } from "~/hooks/useThreadActions";
 import { useDuetWorkspace } from "~/duetWorkspace";
@@ -59,6 +75,8 @@ import {
   useThreadStatus,
 } from "~/state/entities";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "~/state/session";
+import { usePrimaryEnvironmentId } from "~/state/environments";
+import { useEnvironmentQuery } from "~/state/query";
 import { environmentThreadShells, threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
@@ -97,6 +115,20 @@ import {
 import { opensFromBody, type DesignHandle } from "./cardDesign";
 import { nowMinuteAtom } from "./nowMinute";
 import { SnoozePresetMenu } from "./SnoozePresetMenu";
+import {
+  blockingCounts,
+  blockingKey,
+  buildTriageQueue,
+  findTriageItem,
+  requestCardKey,
+  requestNoticeKey,
+  sameBlockingCounts,
+  triageBadge,
+  triageSteps,
+  type DesignAreaTarget,
+  type TriageItem,
+  type TriageLabel,
+} from "./triageQueue.logic";
 import {
   SnoozedWorkflowCardRow,
   useWorkflowCardSnooze,
@@ -159,22 +191,364 @@ const snoozedAtom = Atom.family((key: string) =>
   ),
 );
 
+const blockingCountsAtom = Atom.make((get) =>
+  blockingCounts(get(environmentThreadShells.quietThreadShellsAtom)),
+).pipe(
+  Atom.withEquality(sameBlockingCounts),
+  Atom.setIdleTTL(0),
+  Atom.withLabel("everything-blocking-counts"),
+);
+
+const uiNavigateEvents = createEnvironmentRpcSubscriptionAtomFamily(connectionAtomRuntime, {
+  label: "everything:ui-navigate",
+  tag: WS_METHODS.uiNavigate,
+  transform: (stream) => stream.pipe(Stream.rechunk(1)),
+});
+
+const seenUiNavigateIds = new Set<string>();
+
+/**
+ * Listens for server-pushed `ui.navigate` events from `t3_ui_open`.
+ * Only auto-navigates when the server's active-user-turn guard approved `mode: "navigate"` AND
+ * this window is visible; all background/cue events show a non-intrusive "Open" toast instead.
+ */
+function useUiNavigateListener(everything: ScopedThreadRef | null) {
+  const navigate = useNavigate();
+  const m = useMessages();
+  const primary = usePrimaryEnvironmentId();
+  const environmentId = everything?.environmentId ?? primary;
+  const live = useEnvironmentQuery(
+    environmentId ? uiNavigateEvents({ environmentId, input: {} }) : null,
+  );
+  const event: UiNavigateEvent | null | undefined = live.data;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dispatches imperative router/toast actions on server-pushed `ui.navigate` events
+  useEffect(() => {
+    if (!event || !environmentId) return;
+    if (seenUiNavigateIds.has(event.id)) return;
+    seenUiNavigateIds.add(event.id);
+    if (seenUiNavigateIds.size > 128) {
+      const oldest = seenUiNavigateIds.values().next().value;
+      if (oldest !== undefined) seenUiNavigateIds.delete(oldest);
+    }
+
+    const execute = () => {
+      if (event.target.kind === "thread") {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams({
+            environmentId,
+            threadId: event.target.threadId,
+          }),
+        });
+        return;
+      }
+      const store = useDesignAreaStore.getState();
+      if (event.target.kind === "task_card") {
+        const match = findTriageItem(store.queue, event.target.cardKey);
+        if (match && match !== "unclear" && match.target) {
+          if (
+            everything &&
+            (typeof window === "undefined" || !window.location.pathname.startsWith("/tasks"))
+          ) {
+            useRightPanelStore.getState().open(everything, "tasks");
+          }
+          store.openTarget(match.target, null);
+          return;
+        }
+        void navigate({ to: "/tasks", search: { card: event.target.cardKey } });
+        return;
+      }
+      if (typeof window !== "undefined" && window.location.pathname.startsWith("/tasks")) {
+        if (event.target.cardKey) {
+          const match = findTriageItem(store.queue, event.target.cardKey);
+          if (match && match !== "unclear" && match.target) {
+            store.openTarget(match.target, null);
+            return;
+          }
+        }
+        store.startTriage();
+        return;
+      }
+      void navigate({
+        to: "/tasks",
+        search: event.target.cardKey
+          ? { card: event.target.cardKey, triage: true }
+          : { triage: true },
+      });
+    };
+
+    const windowVisible = typeof document === "undefined" || document.visibilityState === "visible";
+    if (event.mode === "navigate" && windowVisible) {
+      execute();
+      return;
+    }
+
+    const label =
+      event.target.title ??
+      (event.target.kind === "tasks_triage"
+        ? m(msg("Guided Triage is ready"))
+        : event.target.kind === "task_card"
+          ? m(msg("A task card is ready to review"))
+          : m(msg("A thread is ready to view")));
+    toastManager.add({
+      type: "info",
+      title: label,
+      ...(event.reason ? { description: event.reason } : {}),
+      actionProps: {
+        children: m(msg("Open")),
+        onClick: execute,
+      },
+    });
+  }, [event, environmentId, everything, m, navigate]);
+}
+
 /** What waits for the user outside Everything: the quiet line, the Tasks count and Needs you. */
 export function useEverythingNeeds(everything: ScopedThreadRef | null) {
+  useUiNavigateListener(everything);
   const key = everything === null ? NO_EVERYTHING : threadKey(everything);
   const cards = useAtomValue(needsCardsAtom(key));
   const notices = useAtomValue(noticesAtom(key)).filter((notice) => notice.snoozedUntil === null);
   const snoozed = useAtomValue(snoozedAtom(key));
+  const blocking = useAtomValue(blockingCountsAtom);
+  const minute = useAtomValue(nowMinuteAtom);
   const workflowDecisions = useWorkflowDecisionCards(everything);
+  const queue = buildTriageQueue({
+    workflowDecisions,
+    cards,
+    notices,
+    nowMs: Date.parse(`${minute}Z`),
+    blocking: (ref) => blocking.get(blockingKey(ref)) ?? 0,
+  });
   return {
     cards,
     notices,
     snoozed,
     workflowDecisions,
+    queue,
     count: cards.length + notices.length + workflowDecisions.active.length,
     /** Threads and helpers, not cards: the number Needs you and its chip show. */
     threads: needsThreadCount([...cards, ...notices], workflowDecisions.active),
   };
+}
+
+/**
+ * Keeps the global Design Area store in step with the live ranked queue and auto-advances
+ * Guided Triage as soon as the open card is answered, dismissed, or snoozed.
+ */
+export function useTriageQueueSync(queue: ReadonlyArray<TriageItem>) {
+  const target = useDesignAreaStore((state) => state.target);
+  const seenOpenKey = useRef<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the live ranked queue to the external Zustand store for Call Helper and voice intents
+  useEffect(() => {
+    useDesignAreaStore.getState().publishQueue(queue);
+  }, [queue]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- advances Guided Triage in the external Zustand store once a live card leaves the snapshot
+  useEffect(() => {
+    const key = target?.key ?? null;
+    if (key === null) {
+      seenOpenKey.current = null;
+      return;
+    }
+    const stillWaiting = queue.some((item) => item.key === key);
+    if (stillWaiting) {
+      seenOpenKey.current = key;
+      return;
+    }
+    // Only auto-advance once the card was seen in the live queue, so a deep link loading in
+    // never closes before its snapshot arrives.
+    if (seenOpenKey.current === key) {
+      seenOpenKey.current = null;
+      useDesignAreaStore.getState().completeAndAdvance(key, queue);
+    }
+  }, [queue, target?.key]);
+}
+
+function TriageBadgePill({ label }: { readonly label: TriageLabel }) {
+  const tone =
+    label === "Urgent" || label.startsWith("Blocks ")
+      ? "bg-warning/20 text-warning-foreground border-warning/40"
+      : label === "1-Way Click"
+        ? "bg-warning/15 text-foreground border-warning/35"
+        : "bg-accent/70 text-foreground/85 border-border";
+  return (
+    <span
+      data-triage-badge={label}
+      className={cn(
+        "inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-3xs font-medium leading-none",
+        tone,
+      )}
+    >
+      {label}
+    </span>
+  );
+}
+
+/**
+ * Crisp 1-by-1 Guided Triage header bar shared by the Tasks panel and `/tasks`.
+ * Shows `Guided Triage · 1 of N · [Badge] · [Prev] [Skip] [Snooze] [Next]` with auto-advance.
+ */
+export function GuidedTriageBar({
+  queue,
+  onSelectTarget,
+  className,
+}: {
+  readonly queue: ReadonlyArray<TriageItem>;
+  readonly onSelectTarget?: (target: DesignAreaTarget | null) => void;
+  readonly className?: string;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const steps = triageSteps(queue);
+  const target = useDesignAreaStore((state) => state.target);
+  const triage = useDesignAreaStore((state) => state.triage);
+  const activeItem = selectActiveTriageItem({ target, queue });
+  const position = selectTriagePosition({ target, queue });
+  const { snooze: snoozeWorkflow } = useWorkflowCardSnooze();
+  const { snoozeThread } = useThreadActions();
+
+  if (steps.length === 0) return null;
+
+  const isGuided = triage.active && activeItem !== null && position !== null;
+  const topBadge = triageBadge(steps[0]!);
+  const activeBadge = activeItem ? triageBadge(activeItem) : topBadge;
+
+  const start = () => {
+    const first = useDesignAreaStore.getState().startTriage(queue);
+    onSelectTarget?.(first);
+  };
+  const prev = () => {
+    const next = useDesignAreaStore.getState().prevInTriage(queue);
+    onSelectTarget?.(next);
+  };
+  const skip = () => {
+    const next = useDesignAreaStore.getState().skipCurrent(queue);
+    onSelectTarget?.(next);
+  };
+  const next = () => {
+    const nextTarget = useDesignAreaStore.getState().nextInTriage(queue);
+    onSelectTarget?.(nextTarget);
+  };
+  const snoozeCurrent = async (until: string) => {
+    if (!activeItem?.target) return;
+    if (activeItem.target.kind === "workflow") {
+      snoozeWorkflow(activeItem.target.key, until);
+      const advanced = useDesignAreaStore
+        .getState()
+        .completeAndAdvance(activeItem.target.key, queue);
+      onSelectTarget?.(advanced);
+      return;
+    }
+    if (activeItem.thread) {
+      const result = await snoozeThread(activeItem.thread, until);
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        const detail = thrownErrorMessage(squashAtomCommandFailure(result), m);
+        toastManager.add({
+          type: "error",
+          title: m(msg("Failed to snooze thread")),
+          ...(detail ? { description: detail } : {}),
+        });
+        return;
+      }
+      const advanced = useDesignAreaStore
+        .getState()
+        .completeAndAdvance(activeItem.target.key, queue);
+      onSelectTarget?.(advanced);
+    }
+  };
+
+  if (!isGuided) {
+    return (
+      <div
+        data-guided-triage-bar="idle"
+        className={cn(
+          "flex flex-wrap items-center gap-1.5 rounded-lg border border-border/80 bg-card/60 px-2.5 py-1.5 text-xs",
+          className,
+        )}
+      >
+        <Button
+          size="xs"
+          variant="outline"
+          data-triage-start
+          data-triage-action="start"
+          onClick={start}
+        >
+          <PlayIcon aria-hidden className="size-3" />
+          <T>Guided Triage</T>
+        </Button>
+        <span className="text-muted-foreground tabular-nums">
+          {gt`${plural(
+            { count: steps.length },
+            {
+              one: part`${{ count: steps.length }} card`,
+              other: part`${{ count: steps.length }} cards`,
+            },
+          )}`}
+        </span>
+        {topBadge ? <TriageBadgePill label={topBadge} /> : null}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-guided-triage-bar="active"
+      className={cn(
+        "flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs",
+        className,
+      )}
+    >
+      <span data-triage-position className="font-medium text-foreground tabular-nums">
+        {gt`Guided Triage · ${{ position: position.position }} of ${{ total: position.total }}`}
+      </span>
+      {activeBadge ? <TriageBadgePill label={activeBadge} /> : null}
+      <div className="ms-auto flex flex-wrap items-center gap-1">
+        <Button
+          size="xs"
+          variant="ghost"
+          data-triage-prev
+          data-triage-action="prev"
+          disabled={position.position <= 1}
+          onClick={prev}
+        >
+          <ChevronLeftIcon aria-hidden className="size-3.5" />
+          <T>Prev</T>
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          data-triage-skip
+          data-triage-action="skip"
+          disabled={position.total <= 1}
+          onClick={skip}
+        >
+          <SkipForwardIcon aria-hidden className="size-3.5" />
+          <T>Skip</T>
+        </Button>
+        {activeItem.target ? (
+          <span data-triage-snooze data-triage-action="snooze">
+            <SnoozePresetMenu
+              environmentId={activeItem.target.environmentId as EnvironmentId}
+              onSnooze={(until) => void snoozeCurrent(until)}
+            />
+          </span>
+        ) : null}
+        <Button
+          size="xs"
+          variant="ghost"
+          data-triage-next
+          data-triage-action="next"
+          disabled={position.total <= 1}
+          onClick={next}
+        >
+          <T>Next</T>
+          <ChevronRightIcon aria-hidden className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 /** Needs the user snoozed: one quiet line in Tasks, each with when it comes back. */
@@ -259,38 +633,82 @@ function SnoozedRow({ need }: { need: SnoozedNeed }) {
 
 /** The cards behind `useEverythingNeeds`, each answered in the thread that asked. */
 export function EverythingNeeds({ needs }: { needs: ReturnType<typeof useEverythingNeeds> }) {
-  // One card at a time opens big in the chat space; opening another switches to it.
-  const [open, setOpen] = useState<{ key: string; from: HTMLElement } | null>(null);
+  // Global store holds the one card open big in the Design Area so Call Helper, `/tasks?card=`,
+  // and Guided Triage stay in sync with manual clicks.
+  const openTarget = useDesignAreaStore((state) => state.target);
+  const fromElement = useDesignAreaStore((state) => state.fromElement);
+  const [listElement, setListElement] = useState<HTMLDivElement | null>(null);
   const { snooze } = useWorkflowCardSnooze();
+  useTriageQueueSync(needs.queue);
+
+  const workflowByKey = new Map(needs.workflowDecisions.active.map((card) => [card.key, card]));
+  const requestByKey = new Map(needs.cards.map((card) => [requestCardKey(card), card]));
+  const noticeByKey = new Map(needs.notices.map((notice) => [requestNoticeKey(notice), notice]));
+
+  const openAnchor =
+    fromElement ?? listElement ?? (typeof document !== "undefined" ? document.body : null);
+  const designFor = (target: DesignAreaTarget): DesignHandle => ({
+    open: openTarget?.key === target.key ? openAnchor : null,
+    onOpen: (from) => useDesignAreaStore.getState().openTarget(target, from),
+    onClose: () => useDesignAreaStore.getState().close(),
+  });
+
   return (
     <BackgroundThreadContext value>
-      <div className="flex flex-col gap-2 text-xs" data-everything-needs>
-        <WorkflowDecisionCardList
-          cards={needs.workflowDecisions.active}
-          onSnooze={(card, until) => snooze(card.key, until)}
-          design={(key) => ({
-            open: open?.key === key ? open.from : null,
-            onOpen: (from) => setOpen({ key, from }),
-            onClose: () => setOpen(null),
-          })}
-        />
-        {needs.cards.map((card) => {
-          const key = cardKey(card);
-          return (
-            <RequestCardView
-              key={key}
-              card={card}
-              design={{
-                open: open?.key === key ? open.from : null,
-                onOpen: (from) => setOpen({ key, from }),
-                onClose: () => setOpen(null),
-              }}
-            />
-          );
+      <div ref={setListElement} className="flex flex-col gap-2 text-xs" data-everything-needs>
+        <GuidedTriageBar queue={needs.queue} />
+        {needs.queue.map((item, rank) => {
+          if (item.source === "workflow" && item.target?.kind === "workflow") {
+            const card = workflowByKey.get(item.key);
+            if (!card) return null;
+            return (
+              <div
+                key={item.key}
+                data-triage-item={item.key}
+                data-triage-rank={rank + 1}
+                data-triage-score={item.score}
+              >
+                <WorkflowDecisionCardList
+                  cards={[card]}
+                  onSnooze={(snoozedCard, until) => {
+                    snooze(snoozedCard.key, until);
+                    if (useDesignAreaStore.getState().target?.key === snoozedCard.key) {
+                      useDesignAreaStore
+                        .getState()
+                        .completeAndAdvance(snoozedCard.key, needs.queue);
+                    }
+                  }}
+                  design={() => designFor(item.target!)}
+                />
+              </div>
+            );
+          }
+          if ((item.source === "approval" || item.source === "question") && item.target) {
+            const card = requestByKey.get(item.key);
+            if (!card) return null;
+            return (
+              <div
+                key={item.key}
+                data-triage-item={item.key}
+                data-triage-rank={rank + 1}
+                data-triage-score={item.score}
+              >
+                <RequestCardView card={card} design={designFor(item.target)} />
+              </div>
+            );
+          }
+          const notice = noticeByKey.get(item.key);
+          return notice ? (
+            <div
+              key={item.key}
+              data-triage-item={item.key}
+              data-triage-rank={rank + 1}
+              data-triage-score={item.score}
+            >
+              <NoticeCard notice={notice} />
+            </div>
+          ) : null;
         })}
-        {needs.notices.map((notice) => (
-          <NoticeCard key={noticeKey(notice)} notice={notice} />
-        ))}
       </div>
     </BackgroundThreadContext>
   );
@@ -351,16 +769,6 @@ function QuietLine({ everything }: { everything: ScopedThreadRef }) {
     </button>
   );
 }
-
-const cardKey = (card: RequestCard) =>
-  JSON.stringify([
-    card.thread.environmentId,
-    card.thread.threadId,
-    card.kind === "approval" ? card.approval.requestId : card.input.requestId,
-  ]);
-
-const noticeKey = (notice: RequestNotice) =>
-  JSON.stringify([notice.thread.environmentId, notice.thread.threadId, notice.kind]);
 
 /** A wait with no card: the thread itself is where the user ends it. */
 function NoticeCard({ notice }: { notice: RequestNotice }) {

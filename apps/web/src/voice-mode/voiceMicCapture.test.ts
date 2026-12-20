@@ -1,17 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   canStitchUtterances,
+  isCardNoteInputElement,
+  isEditableTypingElement,
+  isSpeechBandTone,
+  isWisprShortcutEvent,
   MAX_UTTERANCE_SAMPLES,
   readVoiceMicChunk,
+  SPECULATIVE_PREP_SILENCE_MS,
   stitchVoiceUtterances,
+  TRANSCRIPT_STALL_MS,
   VoiceActivityDetector,
   voiceMicChunkAtMs,
 } from "./voiceMicCapture";
 
-function toneChunk(amplitude: number, samples = 1_600): Float32Array {
+function toneChunk(amplitude: number, samples = 1_600, hz = 1_000): Float32Array {
   const arr = new Float32Array(samples);
   for (let i = 0; i < samples; i++) {
-    arr[i] = Math.sin((i / 16) * Math.PI * 2) * amplitude;
+    arr[i] = Math.sin((i / (16_000 / hz)) * Math.PI * 2) * amplitude;
   }
   return arr;
 }
@@ -237,5 +243,253 @@ describe("mic chunk messages", () => {
     expect(voiceMicChunkAtMs(null, 2.5, 10_000)).toBeNull();
     expect(voiceMicChunkAtMs(2, Number.NaN, 10_000)).toBeNull();
     expect(voiceMicChunkAtMs(2, undefined as unknown as number, 10_000)).toBeNull();
+  });
+});
+
+describe("noiseFloor freeze & bleed fixes (#289)", () => {
+  it("gates noiseFloor calibration on !agentSpeaking and resets learnedNoiseFloor in reset()", () => {
+    const vad = new VoiceActivityDetector();
+    const startFloor = vad.learnedNoiseFloor;
+    const speakerBleed = toneChunk(0.02); // level ~0.056 < speechStart (0.075)
+
+    // Speaker playback while agent is talking must not inflate noiseFloor.
+    for (let i = 0; i < 20; i++) {
+      vad.pushChunk({
+        chunk: speakerBleed,
+        sensitivity: "normal",
+        silenceLimitMs: 900,
+        agentSpeaking: true,
+        bargeInEnabled: true,
+      });
+    }
+    expect(vad.learnedNoiseFloor).toBe(startFloor);
+
+    // Real room noise while agent is quiet does calibrate noiseFloor upward.
+    for (let i = 0; i < 12; i++) {
+      vad.pushChunk({
+        chunk: speakerBleed,
+        sensitivity: "normal",
+        silenceLimitMs: 900,
+        agentSpeaking: false,
+        bargeInEnabled: true,
+      });
+    }
+    expect(vad.learnedNoiseFloor).toBeGreaterThan(0.045);
+
+    // reset() clears learned room noise back to the initial baseline.
+    vad.reset();
+    expect(vad.learnedNoiseFloor).toBe(startFloor);
+  });
+
+  it("adapts noiseFloor upward under sustained high noise and downward above speechStart without freezing", () => {
+    const vad = new VoiceActivityDetector();
+    // Steady ambient noise (~0.095, above normal speechStart 0.075).
+    const loudAmbient = toneChunk(0.034);
+    for (let i = 0; i < 80; i++) {
+      vad.pushChunk({
+        chunk: loudAmbient,
+        sensitivity: "normal",
+        silenceLimitMs: 400,
+        agentSpeaking: false,
+        bargeInEnabled: true,
+      });
+    }
+    const raisedFloor = vad.learnedNoiseFloor;
+    expect(raisedFloor).toBeGreaterThan(0.055);
+    expect(vad.isSpeaking).toBe(false);
+
+    // Ambient drops to ~0.079 (still above speechStart 0.075, below adaptiveStart) -> must drift downward.
+    const mediumAmbient = toneChunk(0.028);
+    // Raise noiseFloor further first via loud idle ambient (< adaptiveStart).
+    for (let i = 0; i < 35; i++) {
+      push(vad, toneChunk(0.048), 400);
+    }
+    const peakFloor = vad.learnedNoiseFloor;
+    expect(peakFloor).toBeGreaterThan(0.09);
+    for (let i = 0; i < 30; i++) {
+      push(vad, mediumAmbient, 400);
+    }
+    expect(vad.learnedNoiseFloor).toBeLessThan(peakFloor - 0.008);
+  });
+
+  it("rejects out-of-band hum and hiss during barge-in while allowing speech-band voice", () => {
+    expect(isSpeechBandTone(-1)).toBe(false);
+    expect(isSpeechBandTone(0)).toBe(false);
+    expect(isSpeechBandTone(1)).toBe(false);
+    expect(isSpeechBandTone(0.5)).toBe(true);
+
+    const vad = new VoiceActivityDetector();
+    const loudHum = toneChunk(0.25, 1_600, 60);
+    const loudHiss = toneChunk(0.25, 1_600, 4_000);
+    for (const nonSpeech of [loudHum, loudHiss]) {
+      for (let i = 0; i < 4; i++) {
+        const res = vad.pushChunk({
+          chunk: nonSpeech,
+          sensitivity: "normal",
+          silenceLimitMs: 500,
+          agentSpeaking: true,
+          bargeInEnabled: true,
+        });
+        expect(res.bargeInTriggered).toBe(false);
+        expect(res.speechStarted).toBe(false);
+      }
+    }
+
+    // Speech-band audio (1,000 Hz) triggers barge-in on the 2nd sustained frame.
+    const voice = toneChunk(0.25, 1_600, 1_000);
+    expect(
+      vad.pushChunk({
+        chunk: voice,
+        sensitivity: "normal",
+        silenceLimitMs: 500,
+        agentSpeaking: true,
+        bargeInEnabled: true,
+      }).bargeInTriggered,
+    ).toBe(false);
+    expect(
+      vad.pushChunk({
+        chunk: voice,
+        sensitivity: "normal",
+        silenceLimitMs: 500,
+        agentSpeaking: true,
+        bargeInEnabled: true,
+      }).bargeInTriggered,
+    ).toBe(true);
+  });
+
+  it("caps speech-detected on 1.8 s of sound with 0 new live-STT words without falsely stalling silent pauses", () => {
+    const vad = new VoiceActivityDetector();
+    const bleed = toneChunk(0.05); // level ~0.141
+
+    // Trigger speech-detected on non-speech bleed with 0 STT words.
+    const started = vad.pushChunk({
+      chunk: bleed,
+      sensitivity: "normal",
+      silenceLimitMs: 2_800,
+      agentSpeaking: false,
+      bargeInEnabled: true,
+      liveTranscript: { words: 0, revision: 0 },
+    });
+    expect(started.speechStarted).toBe(true);
+
+    const stallFrames = Math.round(TRANSCRIPT_STALL_MS / 100);
+    let stalledStep = started;
+    for (let i = 0; i < stallFrames + 2 && vad.isSpeaking; i++) {
+      stalledStep = vad.pushChunk({
+        chunk: bleed,
+        sensitivity: "normal",
+        silenceLimitMs: 2_800,
+        agentSpeaking: false,
+        bargeInEnabled: true,
+        liveTranscript: { words: 0, revision: 0 },
+      });
+    }
+    expect(stalledStep.stalled).toBe(true);
+    expect(stalledStep.speechCanceled).toBe(true);
+    expect(stalledStep.utterance).toBeNull();
+    expect(vad.isSpeaking).toBe(false);
+    // Learned noiseFloor rose so the same bleed stops re-opening speech.
+    expect(
+      vad.pushChunk({
+        chunk: bleed,
+        sensitivity: "normal",
+        silenceLimitMs: 2_800,
+        agentSpeaking: false,
+        bargeInEnabled: true,
+        liveTranscript: { words: 0, revision: 0 },
+      }).speechStarted,
+    ).toBe(false);
+
+    // Negative case: a 2.2 s silent pause inside a 2.8 s trailing thought never falsely stalls,
+    // and silenceMs crosses SPECULATIVE_PREP_SILENCE_MS at 500 ms.
+    vad.reset();
+    const voice = toneChunk(0.12);
+    const quiet = toneChunk(0.001);
+    vad.pushChunk({
+      chunk: voice,
+      sensitivity: "normal",
+      silenceLimitMs: 2_800,
+      agentSpeaking: false,
+      bargeInEnabled: true,
+      liveTranscript: { words: 3, revision: 1 },
+    });
+    let sawSpeculativeQuiet = false;
+    for (let i = 0; i < 22; i++) {
+      const step = vad.pushChunk({
+        chunk: quiet,
+        sensitivity: "normal",
+        silenceLimitMs: 2_800,
+        agentSpeaking: false,
+        bargeInEnabled: true,
+        liveTranscript: { words: 3, revision: 1 },
+      });
+      if (step.silenceMs >= SPECULATIVE_PREP_SILENCE_MS) sawSpeculativeQuiet = true;
+      expect(step.stalled).toBe(false);
+      expect(vad.isSpeaking).toBe(true);
+    }
+    expect(sawSpeculativeQuiet).toBe(true);
+    // Resuming speech after the 2.2 s pause does not immediately stall before STT hears new words.
+    const resumed = vad.pushChunk({
+      chunk: voice,
+      sensitivity: "normal",
+      silenceLimitMs: 2_800,
+      agentSpeaking: false,
+      bargeInEnabled: true,
+      liveTranscript: { words: 3, revision: 1 },
+    });
+    expect(resumed.stalled).toBe(false);
+    expect(vad.isSpeaking).toBe(true);
+  });
+});
+
+describe("Wispr Flow & card-note typing coexistence guards", () => {
+  const fakeEl = (props: {
+    readonly tagName: string;
+    readonly cardNote?: boolean;
+    readonly contentEditable?: boolean;
+    readonly readOnly?: boolean;
+    readonly disabled?: boolean;
+  }) => ({
+    tagName: props.tagName,
+    isContentEditable: props.contentEditable === true,
+    readOnly: props.readOnly === true,
+    disabled: props.disabled === true,
+    closest: (selector: string) => {
+      if (selector.includes("data-card-note-input") && props.cardNote) return {};
+      if (selector.includes("contenteditable") && props.contentEditable) return {};
+      return null;
+    },
+  });
+
+  it("detects [data-card-note-input], editable textareas, and contenteditable hosts with negative cases", () => {
+    const cardNote = fakeEl({ tagName: "TEXTAREA", cardNote: true });
+    const textarea = fakeEl({ tagName: "TEXTAREA" });
+    const editableDiv = fakeEl({ tagName: "DIV", contentEditable: true });
+    const readOnlyTextarea = fakeEl({ tagName: "TEXTAREA", readOnly: true });
+    const disabledTextarea = fakeEl({ tagName: "TEXTAREA", disabled: true });
+    const button = fakeEl({ tagName: "BUTTON" });
+
+    expect(isCardNoteInputElement(cardNote)).toBe(true);
+    expect(isCardNoteInputElement(textarea)).toBe(false);
+    expect(isCardNoteInputElement(button)).toBe(false);
+    expect(isCardNoteInputElement(null)).toBe(false);
+
+    expect(isEditableTypingElement(cardNote)).toBe(true);
+    expect(isEditableTypingElement(textarea)).toBe(true);
+    expect(isEditableTypingElement(editableDiv)).toBe(true);
+    expect(isEditableTypingElement(readOnlyTextarea)).toBe(false);
+    expect(isEditableTypingElement(disabledTextarea)).toBe(false);
+    expect(isEditableTypingElement(button)).toBe(false);
+  });
+
+  it("detects Ctrl+Win Wispr Flow shortcut while ignoring regular modifier combos", () => {
+    expect(isWisprShortcutEvent({ ctrlKey: true, metaKey: false, key: "Meta" })).toBe(true);
+    expect(isWisprShortcutEvent({ ctrlKey: false, metaKey: true, key: "Control" })).toBe(true);
+    expect(isWisprShortcutEvent({ ctrlKey: true, metaKey: true, key: "OS" })).toBe(true);
+
+    // Negative cases: regular copy, bare Win key, and plain typing never trigger Wispr pause.
+    expect(isWisprShortcutEvent({ ctrlKey: true, metaKey: false, key: "c" })).toBe(false);
+    expect(isWisprShortcutEvent({ ctrlKey: false, metaKey: true, key: "Meta" })).toBe(false);
+    expect(isWisprShortcutEvent({ ctrlKey: false, metaKey: false, key: "a" })).toBe(false);
   });
 });

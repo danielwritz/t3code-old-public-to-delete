@@ -48,6 +48,23 @@ describe("caption ticker", () => {
     expect(captionPlacement({ orbCenterX: 100, clusterLeft: 0, viewportWidth: 200 }).width).toBe(
       184,
     );
+    // Respects unobstructed bounds (e.g., expanded 260px left sidebar & 360px right panel)
+    const bounded = captionPlacement({
+      orbCenterX: 290,
+      clusterLeft: 260,
+      viewportWidth: 1280,
+      bounds: { left: 272, right: 908 },
+    });
+    expect(bounded.left + 260).toBeGreaterThanOrEqual(272);
+    expect(bounded.left + 260 + bounded.width).toBeLessThanOrEqual(908);
+    // Negative case: orb near right panel boundary is clamped left so caption never spills over panel
+    const rightClamped = captionPlacement({
+      orbCenterX: 900,
+      clusterLeft: 800,
+      viewportWidth: 1280,
+      bounds: { left: 272, right: 908 },
+    });
+    expect(rightClamped.left + 800 + rightClamped.width).toBeLessThanOrEqual(908);
   });
 });
 
