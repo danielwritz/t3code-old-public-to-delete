@@ -37,7 +37,7 @@ export function CardNote({
 }) {
   const [expandedBody, setExpandedBody] = useState<string | null>(null);
   const found = oneWay ? null : noteBrief(body);
-  const composed = composedBrief !== undefined && composedBrief !== null;
+  const composed = !oneWay && composedBrief !== undefined && composedBrief !== null;
   const brief = found ?? (composed ? { lead: null, warnings: [], links: [] } : null);
   if (brief === null) return <>{renderFull(body, false)}</>;
   const expanded = expandedBody === body;

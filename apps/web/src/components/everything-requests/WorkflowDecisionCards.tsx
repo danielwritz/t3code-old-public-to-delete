@@ -796,7 +796,7 @@ export function WorkflowDecisionCardSurface({
             card.clickOnly
               ? (value, confirmReason) => {
                   const match = card.choices.find((choice) => choice.value === value);
-                  if (match) void submit(match, confirmReason || reason);
+                  if (match) void submit(match, confirmReason);
                 }
               : undefined
           }
@@ -1070,7 +1070,7 @@ export function WorkflowCardInlineDesignAreaView({
         card.clickOnly
           ? (value, confirmReason) => {
               const match = card.choices.find((choice) => choice.value === value);
-              if (match) void submit(match, confirmReason || reason, true);
+              if (match) void submit(match, confirmReason, true);
             }
           : undefined
       }

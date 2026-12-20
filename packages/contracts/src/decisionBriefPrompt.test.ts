@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,6 +11,9 @@ import {
   type DecisionBriefSelectorSlots,
   type DecisionBriefV1,
 } from "./decisionBriefPrompt.ts";
+import { ExecutionEnvironmentCapabilities } from "./environment.ts";
+
+const decodeCapabilities = Schema.decodeSync(ExecutionEnvironmentCapabilities);
 
 function sailboatBrief(): DecisionBriefV1 {
   return {
@@ -73,6 +77,16 @@ describe("decisionBriefPrompt contract constants", () => {
     expect(DECISION_BRIEF_VERSION).toBe("decision-brief@1.0.0");
     expect(DECISION_BRIEF_SELECTOR_INSTRUCTIONS).toContain("Return only allowed IDs as JSON");
     expect(DECISION_BRIEF_SELECTOR_INSTRUCTIONS).toContain("Never recommend or act");
+  });
+
+  it("decodes future integer versions of voiceConverseStream and decisionBrief capabilities", () => {
+    const decoded = decodeCapabilities({
+      repositoryIdentity: true,
+      voiceConverseStream: 2,
+      decisionBrief: 3,
+    });
+    expect(decoded.voiceConverseStream).toBe(2);
+    expect(decoded.decisionBrief).toBe(3);
   });
 });
 

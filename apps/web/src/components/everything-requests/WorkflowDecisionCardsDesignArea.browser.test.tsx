@@ -409,6 +409,13 @@ describe("WorkflowDecisionCards Design Area context (#196)", () => {
 
     await gateDialog.getByRole("button", { name: "Choose Place order" }).click();
     expect(submitted).toEqual([]);
+    // A waiting Ask-back note in Speak note to card must never be silently attached as the one-way reason.
+    const askBackInput = gateDialog
+      .element()
+      .querySelector<HTMLTextAreaElement>("[data-design-card-note-bar] textarea");
+    expect(askBackInput).not.toBeNull();
+    await userEvent.click(askBackInput!);
+    await userEvent.keyboard("Draft question for later");
     await gateDialog.getByRole("button", { name: 'Confirm "Place order"' }).click();
     expect(submitted).toEqual([{ runId: "gate-pay", name: "decision", choice: "Place order" }]);
   });

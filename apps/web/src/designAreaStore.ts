@@ -143,6 +143,7 @@ export const useDesignAreaStore = create<DesignAreaState>()((set, get) => {
     nextInTriage: (orderedItems) => {
       const items = itemsOr(orderedItems);
       const state = get();
+      if (!state.triage.active && state.target === null) return null;
       const next = pickNextTarget(
         items,
         state.target?.key ?? null,
@@ -166,6 +167,7 @@ export const useDesignAreaStore = create<DesignAreaState>()((set, get) => {
     skipCurrent: (orderedItems) => {
       const items = itemsOr(orderedItems);
       const state = get();
+      if (!state.triage.active && state.target === null) return null;
       const current = state.target?.key ?? null;
       const skippedKeys =
         current === null || state.triage.skippedKeys.includes(current)

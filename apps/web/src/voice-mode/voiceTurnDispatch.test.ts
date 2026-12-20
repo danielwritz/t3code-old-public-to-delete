@@ -431,4 +431,16 @@ describe("voice turn dispatch with zero-LLM local triage intents", () => {
     }
     expect(calls).toEqual(["nextTask:declined"]);
   });
+
+  it("never intercepts triage phrases like 'skip it' or 'okay, next one' on a plain thread call", async () => {
+    const { actions, calls } = makeTriageActions();
+    const openThread = vi.fn(() => false);
+
+    for (const phrase of ["skip it", "okay, next one", "pass", "next approval"]) {
+      const { sent, result } = await send(phrase, null, openThread, undefined, actions);
+      expect(sent).toEqual([`${phrase}\n\n${BRIEF_VOICE_TEXT_HINT}`]);
+      expect(result).toMatchObject({ route: "local-stt", transcript: phrase });
+    }
+    expect(calls).toEqual([]);
+  });
 });

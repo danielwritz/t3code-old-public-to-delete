@@ -14,6 +14,7 @@ import {
   QuestionDesign,
   type DesignCardNoteDraft,
 } from "./DesignArea";
+import { CardNote } from "./CardNote";
 import type { DesignCardLink, TurnEntry } from "./designArea.logic";
 import type { ScreenSightRefReader } from "../../voice-mode/screenSight/screenSightBridge";
 
@@ -1132,6 +1133,64 @@ it("arms and confirms a one-way decision in 2 clicks inside Design Area while bl
   await area.getByRole("button", { name: 'Confirm "Green"' }).click();
   expect(confirmed).toEqual([{ value: "Green", reason: "Blends with the garden hedge" }]);
   expect(props.onPick).not.toHaveBeenCalled();
+});
+
+it("stacks the one-way Confirm question cleanly above Cancel on a 390 px viewport and ignores composedBrief on one-way CardNote", async () => {
+  const props = setup();
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(390, 844);
+
+  const longChoiceQuestion: Asked = {
+    ...question,
+    options: [
+      { label: "Order cedar boards", description: "Locks Friday morning lumber drop-off." },
+      { label: "Hold quote", description: "Keep the quote open until next week." },
+    ],
+  };
+
+  await using screen = await render(
+    <Opener
+      {...props}
+      asked={longChoiceQuestion}
+      oneWay
+      onConfirmOneWay={() => {}}
+      body="Lumber total is $340. Warning: custom cuts cannot be refunded once started."
+    />,
+  );
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+  await area.getByRole("button", { name: "Choose Order cedar boards" }).click();
+
+  const questionEl = area
+    .element()
+    .querySelector<HTMLElement>("[data-design-one-way-confirm-question]")!;
+  const cancelEl = area.element().querySelector<HTMLElement>("[data-design-one-way-cancel]")!;
+  expect(questionEl).not.toBeNull();
+  expect(cancelEl).not.toBeNull();
+  const qRect = questionEl.getBoundingClientRect();
+  const cRect = cancelEl.getBoundingClientRect();
+  expect(qRect.width).toBeGreaterThan(150);
+  expect(qRect.bottom).toBeLessThanOrEqual(cRect.top + 1);
+
+  // One-way CardNote never hides the full note behind a server-composed brief.
+  const fullNoteBody =
+    "Full warning note that must stay visible without collapsing behind a server brief.";
+  await using cardNoteScreen = await render(
+    <CardNote
+      body={fullNoteBody}
+      oneWay
+      composedBrief={<p>Short summary</p>}
+      renderFull={(text) => <p data-full-one-way-note="">{text}</p>}
+      renderLinks={() => null}
+    />,
+  );
+  expect(cardNoteScreen.container.querySelector("[data-design-card-brief]")).toBeNull();
+  expect(cardNoteScreen.container.querySelector("[data-full-one-way-note]")?.textContent).toBe(
+    fullNoteBody,
+  );
 });
 
 it("switches matched before/after images across Side by side, Flip Before / After, and Zoom while keeping native media seeking", async () => {

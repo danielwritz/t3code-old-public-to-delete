@@ -110,6 +110,15 @@ describe("useDesignAreaStore", () => {
     expect(useDesignAreaStore.getState().target).toBeNull();
   });
 
+  it("refuses nextInTriage and skipCurrent when triage is idle and no card is open", () => {
+    const store = useDesignAreaStore.getState();
+    store.publishQueue(ITEMS);
+    expect(store.nextInTriage()).toBeNull();
+    expect(store.skipCurrent()).toBeNull();
+    expect(useDesignAreaStore.getState().target).toBeNull();
+    expect(useDesignAreaStore.getState().triage.active).toBe(false);
+  });
+
   it("exposes active card metadata and ActiveSurfaceSnapshot for Call Helper and Screen sight", () => {
     const store = useDesignAreaStore.getState();
     store.publishQueue(ITEMS);

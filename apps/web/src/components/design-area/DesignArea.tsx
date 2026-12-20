@@ -471,9 +471,9 @@ export function QuestionDesign({
   const [armed, setArmed] = useState<{ question: string; value: string } | null>(null);
   const [confirmReason, setConfirmReason] = useState("");
   const briefState = useDecisionBrief(
-    decision?.key ?? null,
-    decision?.revision ?? null,
-    decision ? thread.environmentId : null,
+    oneWay ? null : (decision?.key ?? null),
+    oneWay ? null : (decision?.revision ?? null),
+    oneWay ? null : decision ? thread.environmentId : null,
   );
   const question = props.questions[props.index];
   // For thread questions (no workflow Ask back bar), spoken card-notes append to the typed answer
@@ -1095,32 +1095,39 @@ function OneWayConfirmBar({
       aria-label={gt`Confirm one-way choice`}
       className="flex shrink-0 flex-col gap-2 border-t border-warning/60 bg-warning/10 px-4 py-3"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-foreground">
-          <ShieldAlertIcon aria-hidden className="size-4 shrink-0 text-warning-foreground" />
-          <T>
-            Confirm “<Var>{label}</Var>”?
-          </T>
+      <div className="flex flex-col gap-2">
+        <span
+          data-design-one-way-confirm-question=""
+          className="inline-flex min-w-0 items-start gap-1.5 text-sm font-medium leading-snug text-foreground"
+        >
+          <ShieldAlertIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+          <span className="min-w-0 break-words">
+            <T>
+              Confirm “<Var>{label}</Var>”?
+            </T>
+          </span>
         </span>
-        <Button
-          size="sm-touch"
-          variant="outline"
-          data-design-one-way-cancel=""
-          disabled={disabled}
-          onClick={onCancel}
-        >
-          <T>Cancel</T>
-        </Button>
-        <Button
-          size="sm-touch"
-          data-design-one-way-confirm-submit=""
-          disabled={disabled}
-          onClick={onConfirm}
-        >
-          <T>
-            Confirm "<Var>{label}</Var>"
-          </T>
-        </Button>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            size="sm-touch"
+            variant="outline"
+            data-design-one-way-cancel=""
+            disabled={disabled}
+            onClick={onCancel}
+          >
+            <T>Cancel</T>
+          </Button>
+          <Button
+            size="sm-touch"
+            data-design-one-way-confirm-submit=""
+            disabled={disabled}
+            onClick={onConfirm}
+          >
+            <T>
+              Confirm "<Var>{label}</Var>"
+            </T>
+          </Button>
+        </div>
       </div>
       <Textarea
         size="sm"
@@ -1518,7 +1525,7 @@ function CardBody({ design, compact = false }: { design: Design; compact?: boole
         <CardNote
           body={body}
           oneWay={design.oneWay}
-          composedBrief={design.brief ?? undefined}
+          composedBrief={design.oneWay ? undefined : (design.brief ?? undefined)}
           briefClassName="rounded-xl border border-border bg-card px-3 py-2 text-sm"
           toggleClassName="px-1"
           renderFull={(text, opened) => (

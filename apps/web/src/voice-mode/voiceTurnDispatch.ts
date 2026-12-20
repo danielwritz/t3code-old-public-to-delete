@@ -103,6 +103,12 @@ export interface VoiceDispatchContext {
   readonly moveCall?: (transcript: string) => boolean;
   /** Instant zero-LLM local navigation and guided triage actions (`true` = handled locally). */
   readonly triageActions?: TriageVoiceActions;
+  /**
+   * Whether local triage speech commands may intercept this call. Defaults to `true` only when a
+   * Call Helper / fast conversation (`converse`) is active on this call so ordinary thread calls
+   * never swallow replies like "skip it" or "okay, next one".
+   */
+  readonly triageAllowed?: boolean;
   /** A spoken "take me to / open <thread>": true when the app opened it or asked which one. */
   readonly openThread?: (transcript: string) => boolean;
   /**
@@ -465,8 +471,9 @@ export async function dispatchVoiceUtterance(
   context.onStatus?.(transcribed.text);
   // Nothing was sent, so no call waits for a reply.
   const moved = context.moveCall?.(transcribed.text) ? "moved the call" : null;
+  const allowLocalTriage = context.triageAllowed ?? context.converse !== undefined;
   const triage =
-    !moved && context.triageActions
+    !moved && allowLocalTriage && context.triageActions
       ? runVoiceTriageBySpeech(transcribed.text, context.triageActions)
       : null;
   const acted =

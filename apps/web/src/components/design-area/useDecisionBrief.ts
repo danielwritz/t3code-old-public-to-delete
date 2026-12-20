@@ -37,12 +37,14 @@ const EMPTY_SERVER_CONFIG_ATOM = Atom.make(undefined).pipe(
 );
 
 /**
- * Reads `capabilities.decisionBrief === 1` loosely so older contracts and servers
- * without Phase 2 support silently stay on the Phase 1 raw surface.
+ * Reads `capabilities.decisionBrief >= 1` loosely so older contracts and servers
+ * without Phase 2 support silently stay on the Phase 1 raw surface while accepting
+ * future integer capability versions.
  */
 export function hasDecisionBriefCapability(capabilities: unknown): boolean {
   if (typeof capabilities !== "object" || capabilities === null) return false;
-  return (capabilities as Readonly<Record<string, unknown>>).decisionBrief === 1;
+  const version = (capabilities as Readonly<Record<string, unknown>>).decisionBrief;
+  return typeof version === "number" && Number.isInteger(version) && version >= 1;
 }
 
 async function resolveAuthRequestInit(

@@ -532,10 +532,12 @@ export function createFastConversation(deps: FastConversationDeps) {
       .catch(() => {});
   };
 
-  const canStreamEnvironment = (environmentId: string): boolean =>
-    deps.converseStream !== undefined &&
-    (deps.capabilities === undefined ||
-      deps.capabilities(environmentId)?.voiceConverseStream === 1);
+  const canStreamEnvironment = (environmentId: string): boolean => {
+    if (deps.converseStream === undefined) return false;
+    if (deps.capabilities === undefined) return true;
+    const version = deps.capabilities(environmentId)?.voiceConverseStream;
+    return typeof version === "number" && Number.isInteger(version) && version >= 1;
+  };
 
   /** The call helper for a call that opens with it on. */
   const openHelper = (call: OpenCall, host: CallHelperHost) => {

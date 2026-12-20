@@ -688,7 +688,7 @@ describe("readVoiceConverseEventStream & capability-gated streaming", () => {
     let clock = 0;
 
     const capabilitiesByEnv: Record<string, { readonly voiceConverseStream?: number }> = {
-      "env-stream": { voiceConverseStream: 1 },
+      "env-stream": { voiceConverseStream: 2 },
       "env-legacy": {},
       "env-404": { voiceConverseStream: 1 },
     };

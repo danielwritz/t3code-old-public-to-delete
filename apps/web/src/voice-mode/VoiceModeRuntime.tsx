@@ -17,7 +17,7 @@ import { useEffect, useRef, useState } from "react";
 import { readThreadVisits } from "../components/recentThreads/recentThreadVisitsStore";
 import { selectActiveTriageItem, useDesignAreaStore } from "../designAreaStore";
 import { writeLocalStorageValue } from "../hooks/useLocalStorage";
-import { useRightPanelStore } from "../rightPanelStore";
+import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironmentProviders } from "../state/environments";
 import {
@@ -268,6 +268,21 @@ export function createAppTriageVoiceActions(
     useRightPanelStore.getState().open(readVoiceEverythingRef() ?? fallbackRef, "tasks");
   };
 
+  const isTriageSurfaceOpen = (): boolean => {
+    const design = useDesignAreaStore.getState();
+    if (design.triage.active || design.target !== null) return true;
+    if (typeof window !== "undefined" && window.location.pathname.startsWith("/tasks")) {
+      return true;
+    }
+    const byThreadKey = useRightPanelStore.getState().byThreadKey;
+    if (selectActiveRightPanel(byThreadKey, fallbackRef) === "tasks") return true;
+    const everythingRef = readVoiceEverythingRef();
+    if (everythingRef && selectActiveRightPanel(byThreadKey, everythingRef) === "tasks") {
+      return true;
+    }
+    return false;
+  };
+
   return {
     openTasks() {
       ensureTasksPanelOpen();
@@ -280,6 +295,7 @@ export function createAppTriageVoiceActions(
       return true;
     },
     nextTask() {
+      if (!isTriageSurfaceOpen()) return false;
       const store = useDesignAreaStore.getState();
       if (store.queue.length === 0) return false;
       const next = store.nextInTriage();
@@ -288,6 +304,7 @@ export function createAppTriageVoiceActions(
       return true;
     },
     prevTask() {
+      if (!isTriageSurfaceOpen()) return false;
       const store = useDesignAreaStore.getState();
       if (store.queue.length === 0) return false;
       const prev = store.prevInTriage();
@@ -296,6 +313,7 @@ export function createAppTriageVoiceActions(
       return true;
     },
     skipTask() {
+      if (!isTriageSurfaceOpen()) return false;
       const store = useDesignAreaStore.getState();
       if (store.queue.length === 0) return false;
       const next = store.skipCurrent();
@@ -304,6 +322,7 @@ export function createAppTriageVoiceActions(
       return true;
     },
     snoozeTask(preset) {
+      if (!isTriageSurfaceOpen()) return false;
       const store = useDesignAreaStore.getState();
       const activeItem = selectActiveTriageItem(store);
       if (!activeItem?.target) return false;
@@ -334,6 +353,7 @@ export function createAppTriageVoiceActions(
       return false;
     },
     openProof() {
+      if (!isTriageSurfaceOpen()) return false;
       const store = useDesignAreaStore.getState();
       if (store.target === null) {
         const opened = store.startTriage();
@@ -1189,6 +1209,15 @@ function createVoiceUtteranceQueue(initial: {
               summary: words,
             });
           };
+          const everythingRef = readVoiceEverythingRef();
+          const isEverythingCall =
+            everythingRef !== null && scopedThreadKey(everythingRef) === threadKey;
+          const isCallHelperOrEverything =
+            isEverythingCall ||
+            (Boolean(
+              store.settings.fastConversation && refs.fastConversation.current?.has(threadKey),
+            ) &&
+              helperOnCall(threadKey));
           const rawTriage = drivers.triageActions ?? createAppTriageVoiceActions(threadRef);
           const instrumentedTriage: TriageVoiceActions = {
             openTasks: () => {
@@ -1251,7 +1280,9 @@ function createVoiceUtteranceQueue(initial: {
               if (ok) recordLocalAction(m(msg("Move call")), words);
               return ok;
             },
-            triageActions: instrumentedTriage,
+            ...(isCallHelperOrEverything
+              ? { triageActions: instrumentedTriage, triageAllowed: true }
+              : { triageAllowed: false }),
             openThread: (words) => {
               const ok = drivers.openThreadBySpeech(
                 threadKey,

@@ -98,10 +98,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** 1: converse takes `helper: "call"` and returns the reply's own text. */
   voiceCallHelper: Schema.optionalKey(Schema.Int),
   voiceCallHelperVision: Schema.optionalKey(Schema.Int),
-  /** 1: serves `POST /api/voice/converse/stream` with incremental SSE delta/done frames. */
-  voiceConverseStream: Schema.optionalKey(Schema.Literal(1)),
-  /** 1: serves `POST /api/decision-brief` with verified DecisionBrief v1 summaries. */
-  decisionBrief: Schema.optionalKey(Schema.Literal(1)),
+  /** >= 1: serves `POST /api/voice/converse/stream` with incremental SSE delta/done frames. */
+  voiceConverseStream: Schema.optionalKey(Schema.Int),
+  /** >= 1: serves `POST /api/decision-brief` with verified DecisionBrief v1 summaries. */
+  decisionBrief: Schema.optionalKey(Schema.Int),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
