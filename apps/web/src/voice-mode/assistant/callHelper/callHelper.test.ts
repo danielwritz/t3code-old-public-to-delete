@@ -43,6 +43,13 @@ function setup(
     readonly screen?: CallHelperActions["screen"];
     readonly screenHistory?: CallHelperActions["screenHistory"];
     readonly goBack?: CallHelperActions["goBack"];
+    readonly openTask?: CallHelperActions["openTask"];
+    readonly canOpenTask?: CallHelperActions["canOpenTask"];
+    readonly startTriage?: CallHelperActions["startTriage"];
+    readonly nextTask?: CallHelperActions["nextTask"];
+    readonly skipTask?: CallHelperActions["skipTask"];
+    readonly appendCardNote?: CallHelperActions["appendCardNote"];
+    readonly activeTaskCard?: CallHelperActions["activeTaskCard"];
     readonly taskDetails?: CallHelperActions["taskDetails"];
     readonly decisionCards?: CallHelperActions["decisionCards"];
     readonly onActions?: (tags: ReadonlyArray<HelperTag>) => void;
@@ -83,6 +90,13 @@ function setup(
       ...(extra.screen ? { screen: extra.screen } : {}),
       ...(extra.screenHistory ? { screenHistory: extra.screenHistory } : {}),
       ...(extra.goBack ? { goBack: extra.goBack } : {}),
+      ...(extra.openTask ? { openTask: extra.openTask } : {}),
+      ...(extra.canOpenTask ? { canOpenTask: extra.canOpenTask } : {}),
+      ...(extra.startTriage ? { startTriage: extra.startTriage } : {}),
+      ...(extra.nextTask ? { nextTask: extra.nextTask } : {}),
+      ...(extra.skipTask ? { skipTask: extra.skipTask } : {}),
+      ...(extra.appendCardNote ? { appendCardNote: extra.appendCardNote } : {}),
+      ...(extra.activeTaskCard ? { activeTaskCard: extra.activeTaskCard } : {}),
       ...(extra.taskDetails ? { taskDetails: extra.taskDetails } : {}),
       ...(extra.decisionCards ? { decisionCards: extra.decisionCards } : {}),
       follow: (threadId) => followed.push(threadId),
@@ -1930,7 +1944,7 @@ describe("confirmed helper actions callback", () => {
 
 describe("waiting tasks, one at a time", () => {
   it("bumps the version, documents waiting Tasks and {later R#}, and parses the tag", () => {
-    expect(CALL_HELPER_VERSION).toBe("voice-instructions@3.0.13");
+    expect(CALL_HELPER_VERSION).toBe("voice-instructions@3.0.14");
     const instructions = callHelperInstructions("Garden plan");
     expect(instructions).toContain("Eyes-free task readout:");
     expect(instructions).toContain("Do not list all options unprompted.");
@@ -2671,5 +2685,135 @@ describe("eyes-free task details, readout word limit, and durable cards (#269)",
       "Sorry, I lost that. Could you say it again?",
     );
     expect((await bgCall.say("What does Paint Shop need?")).speech).toBe(readout90Words);
+  });
+});
+
+describe("task-first Design Area navigation and Guided Triage", () => {
+  it("routes upgraded {open} on review asks and {open-task} directly to Design Area instead of raw thread chat", async () => {
+    const openedCards: string[] = [];
+    const logged: Array<ReadonlyArray<HelperTag>> = [];
+    const call = setup(
+      [
+        '{open "highest leverage"} Opening Porch Lamp in Design Area.',
+        '{open-task "Garden Fence"} Opening Garden Fence card.',
+        '{open "Garden Fence"} Opening Garden Fence thread.',
+      ],
+      [],
+      [
+        { threadId: "lamp-1", title: "Porch Lamp" },
+        { threadId: "fence-1", title: "Garden Fence" },
+      ],
+      {
+        canOpenTask: (name) => /highest|porch lamp|garden fence/i.test(name),
+        openTask: (name) => {
+          openedCards.push(name);
+          return {
+            ok: true,
+            key: `card-${name}`,
+            title: /highest/i.test(name) ? "Porch Lamp" : name,
+            position: 1,
+            total: 2,
+            badge: "Urgent",
+          };
+        },
+        onActions: (tags) => logged.push(tags),
+      },
+    );
+
+    await call.say("Take me to the highest leverage one to review");
+    expect(openedCards).toEqual(["highest leverage"]);
+    expect(call.opened).toEqual([]);
+    expect(logged[0]).toEqual([{ kind: "open", ref: "highest leverage" }]);
+
+    await call.say("Show me the Garden Fence card");
+    expect(openedCards).toEqual(["highest leverage", "Garden Fence"]);
+    expect(call.opened).toEqual([]);
+    expect(logged[1]).toEqual([{ kind: "open-task", ref: "Garden Fence" }]);
+
+    // Explicit "open the thread" bypasses Design Area and opens raw thread chat
+    await call.say("Open the thread for Garden Fence");
+    expect(call.opened).toEqual(["fence-1"]);
+  });
+
+  it("handles {triage-start}, {next-task}, {skip-task}, {card-note}, and injects open Design Area card metadata into context", async () => {
+    let active: {
+      key: string;
+      title: string;
+      ownerTitle: string | null;
+      badge: string | null;
+      triageActive: boolean;
+      position: number | null;
+      total: number | null;
+    } | null = null;
+    const notes: string[] = [];
+    const call = setup(
+      [
+        "{triage-start} Starting Guided Triage on Porch Lamp.",
+        '{card-note "Try warm bronze sconce"} Added your note.',
+        "{skip-task} Skipping to Garden Fence.",
+        "{next-task} Moving to Rain Chart.",
+      ],
+      [],
+      [],
+      {
+        startTriage: () => {
+          active = {
+            key: "card-lamp",
+            title: "Porch Lamp",
+            ownerTitle: "Porch Lighting",
+            badge: "Urgent",
+            triageActive: true,
+            position: 1,
+            total: 3,
+          };
+          return { ok: true, key: "card-lamp", title: "Porch Lamp", position: 1, total: 3 };
+        },
+        skipTask: () => {
+          active = {
+            key: "card-fence",
+            title: "Garden Fence",
+            ownerTitle: null,
+            badge: "Quick pick",
+            triageActive: true,
+            position: 2,
+            total: 3,
+          };
+          return { ok: true, key: "card-fence", title: "Garden Fence", position: 2, total: 3 };
+        },
+        nextTask: () => {
+          active = {
+            key: "card-rain",
+            title: "Rain Chart",
+            ownerTitle: null,
+            badge: "1-Way Click",
+            triageActive: true,
+            position: 3,
+            total: 3,
+          };
+          return { ok: true, key: "card-rain", title: "Rain Chart", position: 3, total: 3 };
+        },
+        appendCardNote: (text) => {
+          if (!active) return { ok: false };
+          notes.push(text);
+          return { ok: true, title: active.title };
+        },
+        activeTaskCard: () => active,
+      },
+    );
+
+    await call.say("Start guided triage");
+    expect(call.helper.activeCard()?.title).toBe("Porch Lamp");
+
+    await call.say("Add a note to try warm bronze sconce");
+    expect(call.contexts[1]).toContain(
+      'Open Design Area card: "Porch Lamp" [Urgent] (Guided Triage 1 of 3).',
+    );
+    expect(notes).toEqual(["Try warm bronze sconce"]);
+
+    await call.say("Skip this card");
+    expect(call.helper.activeCard()?.title).toBe("Garden Fence");
+
+    await call.say("Next task");
+    expect(call.helper.activeCard()?.title).toBe("Rain Chart");
   });
 });

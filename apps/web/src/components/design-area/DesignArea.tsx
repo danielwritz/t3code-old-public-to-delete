@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { RuntimeRequestId, ScopedThreadRef } from "@t3tools/contracts";
+import type { DecisionBriefV1, RuntimeRequestId, ScopedThreadRef } from "@t3tools/contracts";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
 import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
@@ -12,6 +12,7 @@ import {
   ImageIcon,
   MailIcon,
   Maximize2Icon,
+  MicIcon,
   Minimize2Icon,
   MinusIcon,
   PlusIcon,
@@ -41,8 +42,15 @@ import { environmentThreadDetails } from "~/state/threads";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import ChatMarkdown from "../ChatMarkdown";
 import { CardLinks } from "./CardLinks";
-import { CardNote } from "./CardNote";
+import {
+  appendCardNote,
+  CARD_NOTE_APPEND_EVENT,
+  CardNote,
+  joinCardNote,
+  useCardNoteInbox,
+} from "./CardNote";
 import { DesignEvidenceBlock } from "./DesignMedia";
+import { useDecisionBrief } from "./useDecisionBrief";
 import { LiveBrowserTab } from "./DesignAreaBrowser";
 import { HtmlRenderFrame } from "../chat/HtmlRenderFrame";
 import { ScreenSightRefPreviewPanel } from "../chat/ScreenSightRefChip";
@@ -53,6 +61,7 @@ import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { usePortalContainer } from "../ui/portal-container";
+import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import {
@@ -74,6 +83,8 @@ import {
   evidenceKind,
   type DesignEvidence,
 } from "./designEvidence.logic";
+
+export { appendCardNote, CARD_NOTE_APPEND_EVENT };
 
 const LAYOUTS = ["side", "big", "board"] as const;
 type Layout = (typeof LAYOUTS)[number];
@@ -332,6 +343,17 @@ interface QuestionDesignProps {
   readonly links?: ReadonlyArray<DesignCardLink> | undefined;
   /** One-way card: choices stay locked here and are confirmed on the card in Tasks. */
   readonly oneWay?: boolean | undefined;
+  /**
+   * One-way card answered right here, in two explicit clicks: a choice arms it, then Confirm
+   * sends it. Number keys never arm or confirm. Without it, one-way choices stay locked here.
+   */
+  readonly onConfirmOneWay?: ((value: string, reason: string) => void) | undefined;
+  /** Choices whose Confirm needs a short reason first. */
+  readonly reasonRequired?: ReadonlyArray<string> | undefined;
+  /** The card's own Ask back draft, shared with its sidebar card and filled by spoken notes. */
+  readonly note?: DesignCardNoteDraft | undefined;
+  /** Identity and revision of this exact decision, for a verified review brief when offered. */
+  readonly decision?: { readonly key: string; readonly revision: string } | undefined;
   /** Inline Tasks view: opens the real card's Choose + Confirm controls in place. */
   readonly onShowCard?: (() => void) | undefined;
   /** Test seam for `file:` link activation without `vi.mock`. */
@@ -342,11 +364,29 @@ interface QuestionDesignProps {
   readonly onJumpToOriginThread?: (() => void) | undefined;
 }
 
+/** A card's Ask back draft as the Design Area shows it. Notes go to the thread; they never answer. */
+export interface DesignCardNoteDraft {
+  readonly value: string;
+  readonly onChange: (text: string) => void;
+  /** Sends the draft to the asking thread; absent when the card has no thread to ask. */
+  readonly onAskBack?: (() => void) | undefined;
+  readonly busy: boolean;
+  readonly disabled: boolean;
+  /** Where the last note went, once sent. */
+  readonly sentTo: string | null;
+}
+
 /** What every layout reads. */
 interface Design {
   readonly model: DesignModel;
   readonly body: string | null;
   readonly oneWay: boolean;
+  /** The one-way choice waiting for Confirm, if any. */
+  readonly armed: string | null;
+  /** A verified two-line brief and its fact chips, when the server composed one. */
+  readonly brief: ReactNode | null;
+  /** True while the optional server brief is still composing; never blocks answering. */
+  readonly preparingBrief: boolean;
   readonly thread: ScopedThreadRef;
   readonly looks: ReadonlyArray<Look>;
   readonly selected: ReadonlyArray<string>;
@@ -409,6 +449,10 @@ export function QuestionDesign({
   links,
   oneWay = false,
   onShowCard,
+  onConfirmOneWay,
+  reasonRequired,
+  note,
+  decision,
   onOpenFileLink,
   screenSightReader,
   onJumpToOriginThread,
@@ -424,14 +468,51 @@ export function QuestionDesign({
   const [full, setFull] = useState<{ value: string; from: HTMLElement } | null>(null);
   const [big, setBig] = useState({ question: "", at: 0 });
   const [originOpenFor, setOriginOpenFor] = useState<string | null>(null);
+  const [armed, setArmed] = useState<{ question: string; value: string } | null>(null);
+  const [confirmReason, setConfirmReason] = useState("");
+  const briefState = useDecisionBrief(
+    decision?.key ?? null,
+    decision?.revision ?? null,
+    decision ? thread.environmentId : null,
+  );
   const question = props.questions[props.index];
+  // For thread questions (no workflow Ask back bar), spoken card-notes append to the typed answer
+  // draft and never submit or answer the question.
+  const requestCardKey = JSON.stringify([thread.environmentId, thread.threadId, props.requestId]);
+  useCardNoteInbox(
+    requestCardKey,
+    (text) => {
+      if (note !== undefined || question?.allowCustomAnswer === false) return;
+      props.onType(joinCardNote(props.typed, text));
+    },
+    { open: note === undefined },
+  );
   if (!question) return null;
 
-  const model = designModel(
+  const canConfirm = oneWay && onConfirmOneWay !== undefined;
+  // A one-way card with no Confirm step here stays locked: it is answered on its card.
+  const locked = props.disabled || (oneWay && !canConfirm);
+  const armedValue = canConfirm && armed?.question === question.id ? armed.value : null;
+  const ready = briefState.status === "ready" ? briefState.brief : null;
+
+  const rawModel = designModel(
     question,
     entries.flatMap((entry) => (entry.kind === "text" ? [entry.text] : [])),
     props.questions.length > 1,
   );
+  const model: DesignModel = {
+    ...rawModel,
+    options: rawModel.options.map((option, at) => {
+      // A verified consequence fills only a missing description, for that exact option.
+      const stake = ready?.optionStakes.find(
+        (each) => each.index === at && (each.label === option.value || each.label === option.name),
+      );
+      const description =
+        option.description || stake?.text == null ? option.description : stake.text;
+      // One-way choices stay neutral: no suggested styling, whatever the label says.
+      return { ...option, description, suggested: oneWay ? false : option.suggested };
+    }),
+  };
   const page = entries.findLast(
     (entry): entry is Extract<TurnEntry, { kind: "page" }> => entry.kind === "page",
   );
@@ -469,22 +550,33 @@ export function QuestionDesign({
     const linkKind = evidenceKind(link.url);
     return linkKind !== "image" && linkKind !== "video" && linkKind !== "audio";
   });
+  const armedOption =
+    armedValue === null ? null : (model.options.find((each) => each.value === armedValue) ?? null);
   const design: Design = {
     model,
     body: cardBody,
     oneWay,
+    armed: armedValue,
+    brief: ready ? <ComposedBrief brief={ready} /> : null,
+    preparingBrief: briefState.status === "preparing",
     thread,
     looks,
     selected: props.selected,
     multi: question.multiSelect,
-    disabled: props.disabled,
+    disabled: locked,
     narrow,
     typed: props.typed,
     allowTyped: question.allowCustomAnswer !== false,
     loading,
     // The second click of a double click lands on whatever the first one showed next.
     onChoose: (value, clicks) => {
-      if (props.disabled || clicks > 1) return;
+      if (locked || clicks > 1) return;
+      if (canConfirm) {
+        // Step one of two: arm the choice. Only the Confirm button sends it.
+        setArmed({ question: question.id, value });
+        setConfirmReason("");
+        return;
+      }
       props.onPick(value);
     },
     onPicture: (value, picture) => setFull({ value, from: picture }),
@@ -535,6 +627,8 @@ export function QuestionDesign({
       return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
+    // A one-way card is chosen and confirmed by two real clicks only, never by a key.
+    if (oneWay) return;
     const option = model.options[Number(event.key) - 1];
     if (!option) return;
     event.preventDefault();
@@ -661,7 +755,9 @@ export function QuestionDesign({
             <p role="note" className="inline-flex min-w-0 items-start gap-1.5">
               <ShieldAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
               <span>
-                {onShowCard ? (
+                {canConfirm ? (
+                  <T>One-way action: pick a choice, then click Confirm. Keys never answer.</T>
+                ) : onShowCard ? (
                   <T>
                     One-way action: buttons stay locked here. Open the card to pick and confirm.
                   </T>
@@ -678,7 +774,7 @@ export function QuestionDesign({
                 )}
               </span>
             </p>
-            {onShowCard ? (
+            {onShowCard && !canConfirm ? (
               <Button
                 size="xs"
                 variant="outline"
@@ -789,7 +885,6 @@ export function QuestionDesign({
         <div
           className={cn("flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3", narrow && "overflow-auto")}
         >
-          <CardBody design={design} compact />
           <div
             data-live-browser
             className={cn(
@@ -799,6 +894,7 @@ export function QuestionDesign({
           >
             <LiveBrowserTab thread={thread} tabId={browser.tabId} />
           </div>
+          <CardBody design={design} compact />
           <OptionBar design={design} />
         </div>
       ) : shown === "page" && page ? (
@@ -806,7 +902,6 @@ export function QuestionDesign({
         <div
           className={cn("flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3", narrow && "overflow-auto")}
         >
-          <CardBody design={design} compact />
           <section
             aria-label={page.page.title}
             className={cn(
@@ -820,6 +915,7 @@ export function QuestionDesign({
               threadRef={thread}
             />
           </section>
+          <CardBody design={design} compact />
           <OptionBar design={design} />
         </div>
       ) : shown === "side" ? (
@@ -829,8 +925,27 @@ export function QuestionDesign({
       ) : (
         <Board key={question.id} design={design} />
       )}
+      {canConfirm && armedValue !== null ? (
+        <OneWayConfirmBar
+          label={armedOption?.name ?? armedValue}
+          reason={confirmReason}
+          reasonRequired={reasonRequired?.includes(armedValue) ?? false}
+          disabled={props.disabled}
+          onReason={setConfirmReason}
+          onCancel={() => setArmed(null)}
+          onConfirm={() => {
+            if (props.disabled) return;
+            setArmed(null);
+            onConfirmOneWay?.(armedValue, confirmReason.trim());
+          }}
+        />
+      ) : null}
+      {note ? <CardNoteBar note={note} /> : null}
       {showFooter ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3">
+        <div
+          data-design-area-footer=""
+          className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3"
+        >
           {props.index > 0 ? (
             <Button
               variant="outline"
@@ -875,8 +990,11 @@ export function QuestionDesign({
           thread={thread}
           requestId={props.requestId}
           questionId={question.id}
-          disabled={props.disabled}
-          onChoose={props.onPick}
+          disabled={locked}
+          onChoose={(value) => {
+            design.onChoose(value, 1);
+            setFull(null);
+          }}
           onSendNotes={props.onSendNotes}
           start={Math.max(
             0,
@@ -932,6 +1050,163 @@ function PictureButton({
   );
 }
 
+function ComposedBrief({ brief }: { brief: DecisionBriefV1 }) {
+  return (
+    <div data-design-composed-brief="" className="flex min-w-0 flex-col gap-1.5">
+      <p className="text-sm font-medium text-foreground">{brief.headline}</p>
+      {brief.summary ? <p className="text-xs text-foreground/85">{brief.summary}</p> : null}
+      {brief.keyFacts.length > 0 ? (
+        <ul data-design-key-facts="" className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {brief.keyFacts.map((fact) => (
+            <li key={`${fact.source}:${fact.text}`}>
+              <Badge variant="outline" size="sm" data-design-key-fact="">
+                {fact.text}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function OneWayConfirmBar({
+  label,
+  reason,
+  reasonRequired,
+  disabled,
+  onReason,
+  onCancel,
+  onConfirm,
+}: {
+  label: string;
+  reason: string;
+  reasonRequired: boolean;
+  disabled: boolean;
+  onReason: (text: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const gt = useGT();
+  return (
+    <div
+      role="group"
+      data-design-one-way-confirm=""
+      aria-label={gt`Confirm one-way choice`}
+      className="flex shrink-0 flex-col gap-2 border-t border-warning/60 bg-warning/10 px-4 py-3"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-foreground">
+          <ShieldAlertIcon aria-hidden className="size-4 shrink-0 text-warning-foreground" />
+          <T>
+            Confirm “<Var>{label}</Var>”?
+          </T>
+        </span>
+        <Button
+          size="sm-touch"
+          variant="outline"
+          data-design-one-way-cancel=""
+          disabled={disabled}
+          onClick={onCancel}
+        >
+          <T>Cancel</T>
+        </Button>
+        <Button
+          size="sm-touch"
+          data-design-one-way-confirm-submit=""
+          disabled={disabled}
+          onClick={onConfirm}
+        >
+          <T>
+            Confirm "<Var>{label}</Var>"
+          </T>
+        </Button>
+      </div>
+      <Textarea
+        size="sm"
+        rows={1}
+        data-card-note-input="true"
+        data-design-one-way-reason=""
+        value={reason}
+        disabled={disabled}
+        aria-label={gt`Reason for ${{ choice: label }}`}
+        placeholder={
+          reasonRequired
+            ? gt`Reason required before confirming`
+            : gt`Optional reason for this action`
+        }
+        onChange={(event) => onReason(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          // One-way actions submit ONLY on an explicit click of Confirm, never via Enter.
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+function CardNoteBar({ note }: { note: DesignCardNoteDraft }) {
+  const gt = useGT();
+  return (
+    <div
+      data-design-card-note-bar=""
+      className="flex shrink-0 flex-col gap-1.5 border-t border-border bg-muted/20 px-4 py-2.5"
+    >
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <MicIcon aria-hidden className="size-3.5 shrink-0" />
+          <T>Speak note to card</T>
+        </span>
+        {note.sentTo !== null ? (
+          <span role="status" className="text-2xs text-muted-foreground">
+            <T>
+              Sent to <Var>{note.sentTo}</Var>
+            </T>
+          </span>
+        ) : null}
+      </div>
+      <div className="flex items-start gap-2">
+        <Textarea
+          size="sm"
+          rows={1}
+          data-card-note-input="true"
+          value={note.value}
+          placeholder={
+            note.onAskBack
+              ? gt`Speak or type a note to ask back · never answers the card`
+              : gt`Speak or type an optional note · goes with your choice`
+          }
+          aria-label={gt`Speak note to card`}
+          disabled={note.disabled}
+          readOnly={note.busy}
+          className="min-w-0 flex-1"
+          onChange={(event) => note.onChange(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (!note.onAskBack || event.key !== "Enter") return;
+            if (event.shiftKey || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            note.onAskBack();
+          }}
+        />
+        {note.onAskBack ? (
+          <Button
+            size="sm-touch"
+            variant="outline"
+            data-design-ask-back=""
+            disabled={note.busy || note.value.trim() === ""}
+            onClick={note.onAskBack}
+          >
+            {note.busy ? <Spinner className="size-3" /> : null}
+            <T>Ask back</T>
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function OptionButton({
   design,
   option,
@@ -943,31 +1218,43 @@ function OptionButton({
 }) {
   const gt = useGT();
   const selected = design.selected.includes(option.value);
+  const isArmed = design.armed === option.value;
+  const showSuggested = !design.oneWay && option.suggested;
   return (
     <Button
       size="sm-touch"
-      variant={option.suggested ? "default" : "outline"}
-      aria-pressed={selected}
+      variant={isArmed ? "warning-outline" : showSuggested ? "default" : "outline"}
+      aria-pressed={selected || isArmed}
       aria-label={
         design.multi ? gt`Pick ${{ name: option.name }}` : gt`Choose ${{ name: option.name }}`
       }
       disabled={design.disabled}
       onClick={(event) => design.onChoose(option.value, event.detail)}
     >
-      {design.multi ? selected ? <T>Picked</T> : <T>Pick</T> : <T>Choose</T>}
+      {design.multi ? (
+        selected ? (
+          <T>Picked</T>
+        ) : (
+          <T>Pick</T>
+        )
+      ) : isArmed ? (
+        <T>Selected</T>
+      ) : (
+        <T>Choose</T>
+      )}
       {index < 9 && !design.narrow && !design.oneWay ? (
-        <Kbd variant={option.suggested ? "primary" : "default"}>{index + 1}</Kbd>
+        <Kbd variant={showSuggested ? "primary" : "default"}>{index + 1}</Kbd>
       ) : null}
     </Button>
   );
 }
 
-function OptionText({ option }: { option: DesignOption }) {
+function OptionText({ option, oneWay = false }: { option: DesignOption; oneWay?: boolean }) {
   return (
     <>
       <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
         {option.name}
-        {option.suggested ? (
+        {!oneWay && option.suggested ? (
           <Badge variant="info" size="sm">
             <T>Suggested</T>
           </Badge>
@@ -991,12 +1278,17 @@ function OptionCard({
 }) {
   const look = design.looks.find((each) => each.value === option.value && !each.loose);
   const selected = design.selected.includes(option.value);
+  const isArmed = design.armed === option.value;
   return (
     <div
       data-design-option-card=""
       className={cn(
         "flex h-full min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
-        selected ? "border-primary" : "border-border",
+        isArmed
+          ? "border-warning/70 ring-1 ring-warning/40"
+          : selected
+            ? "border-primary"
+            : "border-border",
       )}
     >
       {look ? <PictureButton design={design} look={look} className="aspect-video" /> : null}
@@ -1006,7 +1298,7 @@ function OptionCard({
         </div>
       ) : null}
       <div className="flex flex-1 flex-col gap-1 p-3">
-        <OptionText option={option} />
+        <OptionText option={option} oneWay={design.oneWay} />
         <div className="mt-auto flex pt-2">
           <OptionButton design={design} option={option} index={index} />
         </div>
@@ -1069,6 +1361,7 @@ function AnswerField({ design }: { design: Design }) {
       <Textarea
         size="sm"
         rows={2}
+        data-card-note-input="true"
         value={design.typed}
         aria-label={hasOptions ? gt`Change something` : gt`Your answer`}
         placeholder={hasOptions ? gt`Or type your answer` : gt`Type your answer`}
@@ -1197,22 +1490,43 @@ function columnsFor(design: Design) {
   ).join(" ");
 }
 
-/** The decision card's own stakes summary, always shown above thread pictures or quotes. */
+/** The decision card's own stakes summary (or verified brief + keyFacts), below visual proof. */
 function CardBody({ design, compact = false }: { design: Design; compact?: boolean }) {
   const body = design.body;
-  if (body === null) return null;
+  if (body === null && design.brief === null && !design.preparingBrief) return null;
   return (
     <div data-design-card-body className="flex shrink-0 flex-col gap-1">
-      <CardNote
-        body={body}
-        oneWay={design.oneWay}
-        briefClassName="rounded-xl border border-border bg-card px-3 py-2 text-sm"
-        toggleClassName="px-1"
-        renderFull={(text, opened) => (
-          <CardBodyFull design={design} body={text} compact={compact} opened={opened} />
-        )}
-        renderLinks={(markdown) => <Markdown text={markdown} thread={design.thread} />}
-      />
+      {design.preparingBrief ? (
+        <p
+          role="status"
+          data-design-brief-preparing=""
+          className="px-1 text-2xs text-muted-foreground"
+        >
+          <T>Preparing review brief…</T>
+        </p>
+      ) : null}
+      {body === null ? (
+        design.brief !== null ? (
+          <div
+            data-design-card-brief
+            className="flex min-w-0 flex-col gap-1 rounded-xl border border-border bg-card px-3 py-2 text-sm"
+          >
+            {design.brief}
+          </div>
+        ) : null
+      ) : (
+        <CardNote
+          body={body}
+          oneWay={design.oneWay}
+          composedBrief={design.brief ?? undefined}
+          briefClassName="rounded-xl border border-border bg-card px-3 py-2 text-sm"
+          toggleClassName="px-1"
+          renderFull={(text, opened) => (
+            <CardBodyFull design={design} body={text} compact={compact} opened={opened} />
+          )}
+          renderLinks={(markdown) => <Markdown text={markdown} thread={design.thread} />}
+        />
+      )}
     </div>
   );
 }
@@ -1311,15 +1625,15 @@ function SideBySide({ design }: { design: Design }) {
   const compactChoices = shownOnly && design.model.options.every((option) => option.text === null);
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-4 pb-4">
+      <Evidence design={design} />
+      {shownOnly ? <ShownHero design={design} /> : null}
       <CardBody design={design} />
       <CameIn design={design} />
-      <Evidence design={design} />
       <MessageBefore design={design} />
       <OriginalContext design={design} />
       {design.onOpenPage && design.model.message === null && !design.loading ? (
         <NothingBefore design={design} />
       ) : null}
-      {shownOnly ? <ShownHero design={design} /> : null}
       {compactChoices ? (
         <OptionBar design={design} />
       ) : (
@@ -1350,7 +1664,7 @@ function OptionBar({ design }: { design: Design }) {
         >
           {options.map((option, index) => (
             <li key={option.value} className="flex min-w-0 flex-col gap-1">
-              <OptionText option={option} />
+              <OptionText option={option} oneWay={design.oneWay} />
               <div className="flex pt-1">
                 <OptionButton design={design} option={option} index={index} />
               </div>
@@ -1405,7 +1719,6 @@ function OneBig({
       design.body === null);
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3">
-      <CardBody design={design} compact />
       {evidenceBig ? <Evidence design={design} /> : null}
       {hasBigFrame ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-auto rounded-xl border border-border bg-muted/30 p-2">
@@ -1473,6 +1786,7 @@ function OneBig({
         </div>
       ) : null}
       {evidenceBig ? null : <Evidence design={design} />}
+      <CardBody design={design} compact />
       {received || beside || !item ? null : <MessageBefore design={design} />}
       <OriginalContext design={design} />
       <OptionBar design={design} />

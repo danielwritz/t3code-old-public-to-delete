@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import type { DraftFirstSend } from "../lib/draftFirstSend";
 import { BRIEF_VOICE_TEXT_HINT, stripVoiceConciseHint } from "./voiceMessageFormat";
+import type { TriageVoiceActions } from "./voiceCallIntents";
 import type { CapturedVoiceUtterance } from "./voiceMicCapture";
 import { dispatchVoiceUtterance, type VoiceDispatchContext } from "./voiceTurnDispatch";
 
@@ -28,6 +29,7 @@ function send(
   outcome: "answered" | "handoff" | "failed" | null,
   openThread?: (transcript: string) => boolean,
   localLab?: (transcript: string) => Promise<boolean>,
+  triageActions?: TriageVoiceActions,
 ): Promise<{
   readonly sent: string[];
   readonly taken: string[];
@@ -62,6 +64,7 @@ function send(
             return CONTEXT;
           },
         }),
+    ...(triageActions ? { triageActions } : {}),
     ...(openThread ? { openThread } : {}),
     ...(localLab ? { localLab } : {}),
     drivers: {
@@ -340,5 +343,92 @@ describe("voice turn dispatch on a draft thread", () => {
     await Promise.all([one, two]);
     expect(sent.filter((input) => input.bootstrap !== undefined)).toHaveLength(1);
     expect(sent.map((input) => input.threadId)).toEqual([draftRef.threadId, draftRef.threadId]);
+  });
+});
+
+describe("voice turn dispatch with zero-LLM local triage intents", () => {
+  const makeTriageActions = (overrides: Partial<TriageVoiceActions> = {}) => {
+    const calls: string[] = [];
+    const actions: TriageVoiceActions = {
+      openTasks: () => {
+        calls.push("openTasks");
+        return true;
+      },
+      startTriage: () => {
+        calls.push("startTriage");
+        return true;
+      },
+      nextTask: () => {
+        calls.push("nextTask");
+        return true;
+      },
+      prevTask: () => {
+        calls.push("prevTask");
+        return true;
+      },
+      skipTask: () => {
+        calls.push("skipTask");
+        return true;
+      },
+      snoozeTask: (preset) => {
+        calls.push(`snoozeTask:${preset}`);
+        return true;
+      },
+      openProof: () => {
+        calls.push("openProof");
+        return true;
+      },
+      ...overrides,
+    };
+    return { actions, calls };
+  };
+
+  it("handles triage commands locally right after STT with zero LLM round-trip", async () => {
+    const { actions, calls } = makeTriageActions();
+    const openThread = vi.fn(() => true);
+
+    for (const phrase of [
+      "open tasks",
+      "walk me through my tasks",
+      "next approval",
+      "snooze this for an hour",
+      "show before and after",
+    ]) {
+      const { sent, asked, result } = await send(
+        phrase,
+        "answered",
+        openThread,
+        undefined,
+        actions,
+      );
+      expect(result).toBeNull();
+      expect(asked).toEqual([]);
+      expect(sent).toEqual([]);
+    }
+    expect(calls).toEqual(["openTasks", "startTriage", "nextTask", "snoozeTask:1h", "openProof"]);
+    expect(openThread).not.toHaveBeenCalled();
+  });
+
+  it("passes negated, question, multi-clause, or declined intents through to Call Helper", async () => {
+    const { actions, calls } = makeTriageActions({
+      nextTask: () => {
+        calls.push("nextTask:declined");
+        return false;
+      },
+    });
+    const openThread = vi.fn(() => false);
+
+    for (const phrase of [
+      "don't skip",
+      "not the next one",
+      "what is the next task?",
+      "skip this one and check Porch Lamp",
+      "next task",
+    ]) {
+      const { asked, result } = await send(phrase, "answered", openThread, undefined, actions);
+      expect(asked).toEqual([phrase]);
+      expect(result).toMatchObject({ route: "conversation", handled: { to: "call" } });
+    }
+    expect(calls).toEqual(["nextTask:declined"]);
   });
 });

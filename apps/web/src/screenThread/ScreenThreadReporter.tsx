@@ -1,5 +1,6 @@
 // Fork-only: keeps useScreenThreadStore on the thread the user is looking at, and tells the
 // local voice server (port 8879) each time it changes, so a call always knows the screen.
+import { useLocation } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
@@ -7,6 +8,7 @@ import { randomUUID } from "../lib/utils";
 import { useQuietThreadShell } from "../state/entities";
 import { LOCAL_KOKORO_BASE_URL } from "../voice-mode/localKokoroTts";
 import {
+  isTasksPathname,
   nextScreenThreadState,
   screenThreadReport,
   type ScreenThreadState,
@@ -70,6 +72,8 @@ function usePageVisible(): boolean {
 
 export function ScreenThreadReporter() {
   const { shownTarget } = useShownThreadRouteTarget();
+  const onTasksPage = useLocation({ select: (location) => isTasksPathname(location.pathname) });
+  const activeSurfaceKind = useScreenThreadStore((state) => state.activeSurface?.kind ?? null);
   const threadRef = shownTarget?.kind === "server" ? shownTarget.threadRef : null;
   const shell = useQuietThreadShell(threadRef);
   const visible = usePageVisible();
@@ -79,6 +83,27 @@ export function ScreenThreadReporter() {
   const helper = !!shell && (shell.lineage.parentThreadId != null || shell.delegatedFrom != null);
   const environmentId = threadRef?.environmentId ?? null;
   const threadId = threadRef?.threadId ?? null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps /tasks on activeSurface without clobbering an open Design Area card
+  useEffect(() => {
+    const store = useScreenThreadStore.getState();
+    if (onTasksPage) {
+      if (activeSurfaceKind === null) {
+        store.setActiveSurface({ kind: "tasks" });
+      }
+      return;
+    }
+    if (activeSurfaceKind === "tasks") {
+      store.clearActiveSurface("tasks");
+    }
+  }, [onTasksPage, activeSurfaceKind]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the /tasks surface if the reporter unmounts
+  useEffect(() => {
+    return () => {
+      useScreenThreadStore.getState().clearActiveSurface("tasks");
+    };
+  }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the shown thread into the store Voice Mode reads and to the local voice server
   useEffect(() => {

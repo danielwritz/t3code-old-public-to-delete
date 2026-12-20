@@ -1,8 +1,22 @@
+/**
+ * Echo cancellation, noise suppression and auto gain, asked for by name: browsers default most of
+ * them on, but an explicit ask keeps speaker playback (narration, game audio) out of the mic.
+ */
+export const MICROPHONE_PROCESSING = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+} as const satisfies MediaTrackConstraints;
+
 export async function requestMicrophone(
   microphoneId: string,
   signal?: AbortSignal,
 ): Promise<MediaStream> {
-  const constraints = { audio: microphoneId ? { deviceId: { exact: microphoneId } } : true };
+  const constraints = {
+    audio: microphoneId
+      ? { ...MICROPHONE_PROCESSING, deviceId: { exact: microphoneId } }
+      : { ...MICROPHONE_PROCESSING },
+  };
   const open = async () => {
     let stream: MediaStream;
     try {
@@ -12,7 +26,7 @@ export async function requestMicrophone(
       if (!microphoneId || (name !== "OverconstrainedError" && name !== "NotFoundError"))
         throw error;
       signal?.throwIfAborted();
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...MICROPHONE_PROCESSING } });
     }
     if (signal?.aborted) {
       stream.getTracks().forEach((track) => track.stop());

@@ -536,4 +536,82 @@ describe("useVoiceModeStore", () => {
     store().leaveThread(keyA);
     expect(store().screenSightV2).toBeNull();
   });
+
+  it("defaults speed, clarity, Wispr pause, and triage order cleanly and migrates legacy storage", () => {
+    expect(DEFAULT_VOICE_MODE_SETTINGS.voiceLoudnessBoost).toBe(true);
+    expect(DEFAULT_VOICE_MODE_SETTINGS.adaptiveEndpointing).toBe(true);
+    expect(DEFAULT_VOICE_MODE_SETTINGS.autoPauseForTyping).toBe(true);
+    expect(DEFAULT_VOICE_MODE_SETTINGS.triageDefaultOrder).toBe("leverage");
+
+    // Legacy saved settings without these keys migrate to safe defaults.
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ttsSpeed: 1.15 }));
+    const migrated = loadStoredVoiceModeSettings();
+    expect(migrated.voiceLoudnessBoost).toBe(true);
+    expect(migrated.adaptiveEndpointing).toBe(true);
+    expect(migrated.autoPauseForTyping).toBe(true);
+    expect(migrated.triageDefaultOrder).toBe("leverage");
+
+    // Explicit false and valid triage orders persist cleanly.
+    const store = () => useVoiceModeStore.getState();
+    store().updateSettings({
+      voiceLoudnessBoost: false,
+      adaptiveEndpointing: false,
+      autoPauseForTyping: false,
+      triageDefaultOrder: "quick-wins",
+    });
+    expect(store().settings).toMatchObject({
+      voiceLoudnessBoost: false,
+      adaptiveEndpointing: false,
+      autoPauseForTyping: false,
+      triageDefaultOrder: "quick-wins",
+    });
+    expect(loadStoredVoiceModeSettings()).toMatchObject({
+      voiceLoudnessBoost: false,
+      adaptiveEndpointing: false,
+      autoPauseForTyping: false,
+      triageDefaultOrder: "quick-wins",
+    });
+
+    store().updateSettings({ triageDefaultOrder: "oldest" });
+    expect(loadStoredVoiceModeSettings().triageDefaultOrder).toBe("oldest");
+
+    // Invalid persisted values fall back safely to defaults (negative sanitization cases).
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        voiceLoudnessBoost: "off",
+        adaptiveEndpointing: 0,
+        autoPauseForTyping: null,
+        triageDefaultOrder: "alphabetical",
+      }),
+    );
+    expect(loadStoredVoiceModeSettings()).toMatchObject({
+      voiceLoudnessBoost: true,
+      adaptiveEndpointing: true,
+      autoPauseForTyping: true,
+      triageDefaultOrder: "leverage",
+    });
+  });
+
+  it("tracks micPausedReason for typing/Wispr coexistence and clears on hangup", () => {
+    const store = () => useVoiceModeStore.getState();
+    const keyA = store().joinThread({ threadRef: refA, title: "Porch Lamp" });
+    expect(store().micPausedReason).toBeNull();
+
+    store().setMicPausedReason("typing");
+    expect(store().micPausedReason).toBe("typing");
+
+    // Unknown reason normalizes to null instead of storing garbage.
+    store().setMicPausedReason("other" as never);
+    expect(store().micPausedReason).toBeNull();
+
+    store().setMicPausedReason("typing");
+    store().leaveThread(keyA);
+    expect(store().micPausedReason).toBeNull();
+
+    store().joinThread({ threadRef: refB, title: "Garden Fence" });
+    store().setMicPausedReason("typing");
+    store().leaveAll();
+    expect(store().micPausedReason).toBeNull();
+  });
 });

@@ -6,6 +6,8 @@ import type { EnvironmentVoiceConverseRequest } from "@t3tools/contracts";
 
 import { readThreadShell } from "../../state/entities";
 import { readEnvironmentProviders } from "../../state/environments";
+import { useScreenThreadStore } from "../../screenThread/screenThreadState";
+import { recordScreenSightTelemetry } from "../assistant/assistantDebugStore";
 import { useVoiceModeStore } from "../voiceModeStore";
 import { voiceNarrationQueue } from "../voiceNarrationQueue";
 import {
@@ -139,7 +141,41 @@ export async function controlScreenSight(
 
 /** Fetches one Assistant Debugger telemetry snapshot (`GET /api/screen-sight/v2/debug`). */
 export function fetchScreenSightDebug(): Promise<ScreenSightV2DebugResponse | null> {
-  return bridge.debug().catch(() => null);
+  return bridge
+    .debug()
+    .then((snapshot) => {
+      if (snapshot) {
+        const scores = snapshot.trigger.lastJevScores;
+        const readScore = (...keys: ReadonlyArray<string>): number | null => {
+          if (!scores) return null;
+          for (const key of keys) {
+            const value = scores[key];
+            if (typeof value === "number" && Number.isFinite(value)) return value;
+          }
+          return null;
+        };
+        const refersToScreen = readScore("refersToScreen", "refers_to_screen_now");
+        const needsMotionBurst = readScore("needsMotionBurst", "needs_motion_burst");
+        const captureMode =
+          snapshot.state === "paused_private"
+            ? "privacy_paused"
+            : snapshot.state === "burst"
+              ? "motion_burst"
+              : snapshot.state === "ambient"
+                ? "ambient_still"
+                : null;
+        recordScreenSightTelemetry({
+          ...(captureMode ? { captureMode } : {}),
+          ...(refersToScreen !== null ? { refersToScreen } : {}),
+          ...(needsMotionBurst !== null ? { needsMotionBurst } : {}),
+          ...(snapshot.trigger.lastJevMs !== null ? { jevMs: snapshot.trigger.lastJevMs } : {}),
+          uiaTarget: snapshot.cursor.uiaHint,
+          activeSurface: useScreenThreadStore.getState().activeSurface,
+        });
+      }
+      return snapshot;
+    })
+    .catch(() => null);
 }
 
 /** Default authenticated ref/asset reader for timeline chips and Design Area origin previews. */
@@ -203,6 +239,8 @@ export function withScreenSightStartTurn<T extends ScreenSightTurn, R>(
 }
 
 const CONTEXT_LIMIT = 20_000;
+/** Explicit context marker telling Call Helper live screen pixels are attached to this turn. */
+export const SCREEN_SIGHT_IMAGE_ATTACHED_MARKER = "[Screen Sight image attached]";
 
 /** Keep the text reference independent of the optional, short-lived visual preview. */
 export function withScreenSightConverse<R>(
@@ -245,7 +283,7 @@ export function withScreenSightConverse<R>(
       );
     };
     const line = await turns.helperLine(payload.utterance, activeCallId, (burst, turn, current) => {
-      if (!activeCallId || !enabled()) return;
+      if (!activeCallId || !enabled()) return false;
       frames = screenSightImages({
         bridge,
         burst,
@@ -254,15 +292,28 @@ export function withScreenSightConverse<R>(
         signal,
         started,
       });
+      return true;
     });
     const images = await frames;
-    const fits = line !== null && payload.context.length + line.length + 2 <= CONTEXT_LIMIT;
+    const attachImages = Boolean(images?.length && enabled() && !signal.aborted);
+    const noteParts = [line, attachImages ? SCREEN_SIGHT_IMAGE_ATTACHED_MARKER : null].filter(
+      (part): part is string => Boolean(part),
+    );
+    const note = noteParts.length ? noteParts.join("\n") : null;
+    const fits = note !== null && payload.context.length + note.length + 2 <= CONTEXT_LIMIT;
+    const fallbackLineFits =
+      !fits && line !== null && payload.context.length + line.length + 2 <= CONTEXT_LIMIT;
+    const nextContext = fits
+      ? `${payload.context}\n\n${note}`
+      : fallbackLineFits
+        ? `${payload.context}\n\n${line}`
+        : payload.context;
     return converse(
       environmentId,
       {
         ...payload,
-        ...(fits ? { context: `${payload.context}\n\n${line}` } : {}),
-        ...(images?.length && enabled() && !signal.aborted ? { images } : {}),
+        context: nextContext,
+        ...(attachImages && images ? { images } : {}),
       },
       signal,
     );

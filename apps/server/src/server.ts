@@ -69,7 +69,12 @@ import * as MathSpeech from "./speech/MathSpeech.ts";
 import * as SpeechAligner from "./speech/SpeechAligner.ts";
 import * as SpeechService from "./speech/SpeechService.ts";
 import * as CloudSpeech from "./speech/CloudSpeech.ts";
-import { speechHttpApiLayer } from "./speech/http.ts";
+import {
+  defaultDecisionBriefLayer,
+  decisionBriefRouteLayer,
+} from "./decisionBrief/decisionBriefHttp.ts";
+import * as ContextCurator from "./speech/contextCurator.ts";
+import { speechHttpApiLayer, voiceConverseStreamRouteLayer } from "./speech/http.ts";
 import * as OpenRouterSignIn from "./speech/OpenRouterSignIn.ts";
 import { speechStreamRouteLayer } from "./speech/stream.ts";
 import * as SpeechSynthesisStreams from "./speech/synthesisStreams.ts";
@@ -1018,6 +1023,9 @@ const layerMakeRoutes = Layer.mergeAll(
     Ws.layer,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
+    voiceConverseStreamRouteLayer,
+    decisionBriefRouteLayer.pipe(Layer.provide(defaultDecisionBriefLayer)),
+    ContextCurator.contextCuratorRouteLayer.pipe(Layer.provide(ContextCurator.layer)),
   ),
   McpGatewayHttp.layer.pipe(
     Layer.provide(

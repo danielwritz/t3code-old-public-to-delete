@@ -10,7 +10,7 @@ import { RuntimeRequestId, ThreadId, type ScopedThreadRef } from "@t3tools/contr
 import { useNavigate } from "@tanstack/react-router";
 import { T, Var, msg, part, plural, useGT, useMessages } from "gt-react";
 import * as Schema from "effect/Schema";
-import { ArrowLeftIcon, ShieldAlertIcon } from "lucide-react";
+import { ShieldAlertIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { cn, newMessageId } from "~/lib/utils";
@@ -24,7 +24,8 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import { useVoiceModeStore } from "~/voice-mode/voiceModeStore";
 import ChatMarkdown from "../ChatMarkdown";
 import { CardLinks } from "../design-area/CardLinks";
-import { CardNote } from "../design-area/CardNote";
+import { CardNote, joinCardNote, useCardNoteInbox } from "../design-area/CardNote";
+import type { DesignCardNoteDraft } from "../design-area/DesignArea";
 import { WorkflowCardDesignArea } from "../design-area/WorkflowCardDesignArea";
 import { PickALookChoices } from "../pick-a-look/PickALook";
 import { Badge } from "../ui/badge";
@@ -366,7 +367,17 @@ export function WorkflowDecisionCardSurface({
       ? null
       : (shared ?? { open: ownOpen, onOpen: setOwnOpen, onClose: () => setOwnOpen(null) });
   const isDesignOpen = design !== null && design.open !== null;
-  const sidebarCollapsed = isDesignOpen && !card.clickOnly && !showFullWhileOpen;
+  // Collapse ALL open cards (regular and one-way) to a 2-line active tile while Design Area is open.
+  const sidebarCollapsed = isDesignOpen && !showFullWhileOpen;
+
+  useCardNoteInbox(
+    card.key,
+    (text) => {
+      setReason((current) => joinCardNote(current, text));
+      setSentTo(null);
+    },
+    { open: isDesignOpen },
+  );
 
   const openDesign = (from: HTMLElement) => {
     if (!design) return;
@@ -551,11 +562,9 @@ export function WorkflowDecisionCardSurface({
             <T>Reviewing in Design Area</T>
           </span>
           <span className="flex-1" />
-          {!card.clickOnly ? (
-            <InlineButton tone="muted" onClick={() => setShowFullWhileOpen((current) => !current)}>
-              {sidebarCollapsed ? <T>Show card</T> : <T>Hide card</T>}
-            </InlineButton>
-          ) : null}
+          <InlineButton tone="muted" onClick={() => setShowFullWhileOpen((current) => !current)}>
+            {sidebarCollapsed ? <T>Show card</T> : <T>Hide card</T>}
+          </InlineButton>
           <InlineButton
             tone="muted"
             onClick={() => {
@@ -646,47 +655,48 @@ export function WorkflowDecisionCardSurface({
               }}
             />
           ) : (
-            <div className="flex flex-col gap-1.5 px-3 pt-2 pb-2">
-              <div className="flex flex-wrap gap-1.5">
-                {card.choices.map((choice) => {
-                  const isArmed = armedChoice?.value === choice.value;
-                  const isPending = pendingChoice === choice.value;
-                  // Never pre-highlight a recommended choice on one-way / click-only cards.
-                  const showRecommended = !card.clickOnly && choice.recommended;
-                  return (
-                    <Button
-                      key={choice.value}
-                      size="xs"
-                      variant={
-                        isArmed ? "warning-outline" : showRecommended ? "default" : "outline"
-                      }
-                      aria-pressed={isArmed}
-                      disabled={choicesLocked}
-                      onClick={() => handleChoiceClick(choice)}
-                    >
-                      {isPending ? <Spinner className="size-3" /> : null}
-                      <span>{choice.value}</span>
-                      {showRecommended ? (
-                        <Badge variant="outline" size="sm">
-                          <T>Recommended</T>
-                        </Badge>
+            <div data-card-choices="" className="flex flex-col gap-1.5 px-3 pt-2 pb-2">
+              {card.choices.map((choice) => {
+                const isArmed = armedChoice?.value === choice.value;
+                const isPending = pendingChoice === choice.value;
+                // Never pre-highlight a recommended choice on one-way / click-only cards.
+                const showRecommended = !card.clickOnly && choice.recommended;
+                return (
+                  <Button
+                    key={choice.value}
+                    size="xs-multiline"
+                    variant={isArmed ? "warning-outline" : showRecommended ? "default" : "outline"}
+                    aria-pressed={isArmed}
+                    disabled={choicesLocked}
+                    className="w-full flex-col items-start justify-start text-start"
+                    onClick={() => handleChoiceClick(choice)}
+                  >
+                    <span className="flex w-full flex-col gap-0.5">
+                      <span className="flex w-full flex-wrap items-center gap-1.5">
+                        {isPending ? <Spinner className="size-3" /> : null}
+                        <span className="font-medium">{choice.value}</span>
+                        {showRecommended ? (
+                          <Badge variant="outline" size="sm">
+                            <T>Recommended</T>
+                          </Badge>
+                        ) : null}
+                      </span>
+                      {choice.description !== null ? (
+                        <span
+                          className={cn(
+                            "line-clamp-2 text-2xs font-normal",
+                            showRecommended && !isArmed
+                              ? "text-primary-foreground/85"
+                              : "text-muted-foreground",
+                          )}
+                        >
+                          {choice.description}
+                        </span>
                       ) : null}
-                    </Button>
-                  );
-                })}
-              </div>
-              {card.choices.some((c) => c.description !== null) ? (
-                <ul className="flex flex-col gap-0.5 text-2xs text-muted-foreground">
-                  {card.choices
-                    .filter((c) => c.description !== null)
-                    .map((c) => (
-                      <li key={c.value}>
-                        <span className="font-medium text-foreground/80">{c.value}:</span>{" "}
-                        {c.description}
-                      </li>
-                    ))}
-                </ul>
-              ) : null}
+                    </span>
+                  </Button>
+                );
+              })}
             </div>
           )}
 
@@ -720,6 +730,7 @@ export function WorkflowDecisionCardSurface({
             <Textarea
               size="sm"
               rows={1}
+              data-card-note-input="true"
               value={reason}
               placeholder={
                 askTarget === null
@@ -781,6 +792,30 @@ export function WorkflowDecisionCardSurface({
           body={card.body}
           links={card.links}
           oneWay={card.clickOnly}
+          onConfirmOneWay={
+            card.clickOnly
+              ? (value, confirmReason) => {
+                  const match = card.choices.find((choice) => choice.value === value);
+                  if (match) void submit(match, confirmReason || reason);
+                }
+              : undefined
+          }
+          reasonRequired={card.choices.filter((c) => c.requireReason).map((c) => c.value)}
+          note={{
+            value: reason,
+            onChange: (text) => {
+              setReason(text);
+              setSentTo(null);
+            },
+            onAskBack: askTarget !== null ? () => void askBack() : undefined,
+            busy: asking,
+            disabled: noteDisabled,
+            sentTo,
+          }}
+          decision={{
+            key: workflowDecisionKey(card),
+            revision: workflowDecisionRevision(card),
+          }}
           asker={heading.owner ?? card.ownerTitle ?? heading.title}
           requestId={RuntimeRequestId.make(`workflow:${card.runId}:${card.waitName}`)}
           questions={[cardDesignQuestion(card, gt`Decision`)]}
@@ -789,8 +824,8 @@ export function WorkflowDecisionCardSurface({
           typed=""
           canAdvance={false}
           isLast
-          // One-way cards are answered on the card only, with its Confirm step.
-          disabled={choicesLocked || card.clickOnly}
+          // One-way cards use the 2-step Select -> Confirm bar inside Design Area (never auto-submit).
+          disabled={choicesLocked}
           error={error}
           onPick={(value) => {
             const match = card.choices.find((choice) => choice.value === value);
@@ -812,6 +847,27 @@ export function WorkflowDecisionCardSurface({
 
 /** One durable wait: a retry or a re-ask is a new wait, so it gets a fresh viewer. */
 const workflowDecisionKey = (card: WorkflowDecisionCard) => `${card.key}\u0000${card.askedAt}`;
+
+/** Stable revision fingerprint for a durable decision card's canonical fields. */
+function workflowDecisionRevision(card: WorkflowDecisionCard): string {
+  const payload = JSON.stringify([
+    card.ownerThread?.environmentId ?? null,
+    card.ownerThread?.threadId ?? null,
+    card.askedAt,
+    card.title,
+    card.body,
+    card.clickOnly,
+    card.links.map((link) => [link.label, link.url]),
+    card.choices.map((c) => [c.value, c.description, c.requireReason, c.preview]),
+  ]);
+  // Lightweight FNV-1a 32-bit hash for client revision tagging (never cryptographic).
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i += 1) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `rev-${(hash >>> 0).toString(16)}`;
+}
 
 /** When the owner's other open cards were asked, so a step they share binds to none of them. */
 function useOwnerSiblingAskedAt(card: WorkflowDecisionCard): ReadonlyArray<string> {
@@ -859,53 +915,53 @@ export function WorkflowCardInlineDesignAreaView({
   const serverCanAnswer = useAtomValue(
     serverEnvironment.answerWorkflowQuestion.permissionAtom(card.environmentId),
   );
+  const serverCanCancel = useAtomValue(
+    serverEnvironment.cancelWorkflowRun.permissionAtom(card.environmentId),
+  );
   const answer = useAtomCommand(serverEnvironment.answerWorkflowQuestion, {
     label: "workflow decision answer",
     reportFailure: false,
   });
+  const cancel = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+    label: "workflow decision cancel",
+    reportFailure: false,
+  });
+  const askOwnerThread = useAskOwnerThread();
   const inFlight = useRef(false);
   const [pendingChoice, setPendingChoice] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
+  const [asking, setAsking] = useState(false);
+  const [sentTo, setSentTo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [shownCardKey, setShownCardKey] = useState<string | null>(null);
+
+  useCardNoteInbox(
+    card.key,
+    (text) => {
+      setReason((current) => joinCardNote(current, text));
+      setSentTo(null);
+    },
+    { open: card.ownerThread !== null },
+  );
+
   if (card.ownerThread === null) return null;
 
+  const ownerThread = card.ownerThread;
   const effectiveCanAnswer = canAnswer ?? serverCanAnswer;
-  if (card.clickOnly && shownCardKey === card.key) {
-    return (
-      <div data-inline-decision-card className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
-        <div className="mb-2 flex items-center">
-          <Button
-            size="xs"
-            variant="ghost"
-            data-inline-back-to-design
-            onClick={() => setShownCardKey(null)}
-          >
-            <ArrowLeftIcon aria-hidden className="size-3.5" />
-            <T>Back to Design Area</T>
-          </Button>
-        </div>
-        {onAnswer ? (
-          <WorkflowDecisionCardSurface
-            card={card}
-            canAnswer={effectiveCanAnswer}
-            {...(canCancel === undefined ? {} : { canCancel })}
-            onAnswer={onAnswer}
-            {...(onAskBack ? { onAskBack } : {})}
-            {...(onCancelCard ? { onCancelCard } : {})}
-          />
-        ) : (
-          <WorkflowDecisionCardView card={card} />
-        )}
-      </div>
-    );
-  }
-
+  const effectiveCanCancel = canCancel ?? serverCanCancel;
+  const effectiveAskBack = onAskBack ?? askOwnerThread;
   const heading = cardHeading(card);
-  const locked = !effectiveCanAnswer || pendingChoice !== null;
-  const submit = async (choice: WorkflowDecisionChoice, reasonText?: string) => {
-    if (locked || inFlight.current || card.clickOnly) return;
-    const note = reasonText?.trim() ?? "";
-    if (choice.requireReason && note === "") {
+  const busy = pendingChoice !== null || asking;
+  const locked = !effectiveCanAnswer || busy;
+
+  const submit = async (
+    choice: WorkflowDecisionChoice,
+    reasonText?: string,
+    confirmedOneWay = false,
+  ) => {
+    if (locked || inFlight.current) return;
+    if (card.clickOnly && !confirmedOneWay) return;
+    const noteText = (reasonText ?? reason).trim();
+    if (choice.requireReason && noteText === "") {
       setError(gt`Add a short reason before choosing ${{ choice: choice.value }}.`);
       return;
     }
@@ -916,19 +972,87 @@ export function WorkflowCardInlineDesignAreaView({
       runId: card.runId,
       name: card.waitName,
       choice: choice.value,
-      ...(note === "" ? {} : { reason: note }),
+      ...(noteText === "" ? {} : { reason: noteText }),
     };
-    if (onAnswer) {
-      const failure = await onAnswer(payload);
-      if (failure !== null) setError(failure);
-    } else {
-      const result = await answer({ environmentId: card.environmentId, input: payload });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        setError(failureText(result));
+    try {
+      if (onAnswer) {
+        const failure = await onAnswer(payload);
+        if (failure !== null) setError(failure);
+      } else {
+        const result = await answer({ environmentId: card.environmentId, input: payload });
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          setError(failureText(result));
+        }
       }
+    } finally {
+      inFlight.current = false;
+      setPendingChoice(null);
     }
-    inFlight.current = false;
-    setPendingChoice(null);
+  };
+
+  const askBack = async () => {
+    const noteText = reason.trim();
+    if (noteText === "" || busy || inFlight.current) return;
+    const shouldCancel = clearsOnAskBack(card);
+    const canClearCard = shouldCancel && effectiveCanCancel;
+    const ownerLabel = card.ownerTitle ?? gt`the asking thread`;
+    inFlight.current = true;
+    setAsking(true);
+    setError(null);
+    setSentTo(null);
+    try {
+      const askFailure = await effectiveAskBack(
+        ownerThread,
+        formatAskBackMessage(card.title, noteText, canClearCard),
+      );
+      if (askFailure !== null) {
+        setError(askFailure);
+        return;
+      }
+      setReason("");
+      if (!shouldCancel) {
+        setSentTo(ownerLabel);
+        return;
+      }
+      if (!canClearCard) {
+        setError(
+          gt`Sent to ${{ target: ownerLabel }}, but could not clear the card because cancel permission is unavailable.`,
+        );
+        return;
+      }
+      const cancelFailure = onCancelCard
+        ? await onCancelCard({ runId: card.runId, reason: ASK_BACK_CANCEL_REASON })
+        : await cancel({
+            environmentId: card.environmentId,
+            input: { runId: card.runId, reason: ASK_BACK_CANCEL_REASON },
+          }).then((result) =>
+            result._tag === "Failure" && !isAtomCommandInterrupted(result)
+              ? failureText(result)
+              : null,
+          );
+      if (cancelFailure !== null) {
+        setError(
+          gt`Sent to ${{ target: ownerLabel }}, but could not clear the card: ${{ error: cancelFailure }}`,
+        );
+        return;
+      }
+      setSentTo(ownerLabel);
+    } finally {
+      inFlight.current = false;
+      setAsking(false);
+    }
+  };
+
+  const noteDraft: DesignCardNoteDraft = {
+    value: reason,
+    onChange: (text) => {
+      setReason(text);
+      setSentTo(null);
+    },
+    onAskBack: () => void askBack(),
+    busy: asking,
+    disabled: pendingChoice !== null,
+    sentTo,
   };
 
   return (
@@ -936,13 +1060,26 @@ export function WorkflowCardInlineDesignAreaView({
       key={workflowDecisionKey(card)}
       card={card}
       inline
-      thread={card.ownerThread}
+      thread={ownerThread}
       onClose={onClose}
       askedAt={card.askedAt}
       body={card.body}
       links={card.links}
       oneWay={card.clickOnly}
-      onShowCard={card.clickOnly ? () => setShownCardKey(card.key) : undefined}
+      onConfirmOneWay={
+        card.clickOnly
+          ? (value, confirmReason) => {
+              const match = card.choices.find((choice) => choice.value === value);
+              if (match) void submit(match, confirmReason || reason, true);
+            }
+          : undefined
+      }
+      reasonRequired={card.choices.filter((c) => c.requireReason).map((c) => c.value)}
+      note={noteDraft}
+      decision={{
+        key: workflowDecisionKey(card),
+        revision: workflowDecisionRevision(card),
+      }}
       asker={heading.owner ?? card.ownerTitle ?? heading.title}
       requestId={RuntimeRequestId.make(`workflow:${card.runId}:${card.waitName}`)}
       questions={[cardDesignQuestion(card, gt`Decision`)]}
@@ -951,8 +1088,7 @@ export function WorkflowCardInlineDesignAreaView({
       typed=""
       canAdvance={false}
       isLast
-      // One-way cards are answered on the card only, with its Confirm step.
-      disabled={locked || card.clickOnly}
+      disabled={locked}
       error={error}
       onPick={(value) => {
         const match = card.choices.find((choice) => choice.value === value);
@@ -964,6 +1100,7 @@ export function WorkflowCardInlineDesignAreaView({
       onSendNotes={(notesText) => {
         const revise = card.clickOnly ? null : reviseChoiceForNotes(card.choices);
         if (revise) void submit(revise, notesText);
+        else setReason(notesText);
       }}
     />
   );

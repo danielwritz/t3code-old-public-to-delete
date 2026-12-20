@@ -1,14 +1,18 @@
 import type { EnvironmentVoiceConverseRequest } from "@t3tools/contracts";
 
+import { useScreenThreadStore } from "../../screenThread/screenThreadState";
+import { recordScreenSightTelemetry } from "../assistant/assistantDebugStore";
 import {
   SCREEN_SIGHT_V2_HELPER_PREVIEW_TIMEOUT_MS,
+  screenSightLiveStateAllows,
   type ScreenSightBridge,
+  type ScreenSightV2LiveState,
   type ScreenSightV2RefManifest,
 } from "./screenSightBridge";
 import type { ScreenSightUtteranceRef } from "./screenSightTurn";
 
 type Images = NonNullable<EnvironmentVoiceConverseRequest["images"]>;
-type Reader = Pick<ScreenSightBridge, "isV2" | "getRefAssetBlob" | "debug">;
+type Reader = Pick<ScreenSightBridge, "isV2" | "getRefAssetBlob">;
 
 async function resize(
   blob: Blob,
@@ -48,16 +52,55 @@ async function resize(
   }
 }
 
-/** Spend only the remainder of the existing preview budget. No retries or cached frames. */
+/** The frames to read: one crisp still for a static screen, else the burst's trigger and peak. */
+export function screenSightVisionFrames(
+  burst: ScreenSightV2RefManifest,
+): ReadonlyArray<{ readonly filename: string; readonly role: string }> {
+  const still = burst.stillAssetFilename;
+  if (burst.captureMode === "ambient_still" && still) return [{ filename: still, role: "still" }];
+  const frames = ["trigger", "peak"].flatMap((role) =>
+    burst.keyframes.filter((frame) => frame.role === role).slice(0, 1),
+  );
+  if (frames.length) return frames;
+  return still ? [{ filename: still, role: "still" }] : [];
+}
+
+/**
+ * Spend only the remainder of the existing preview budget. No retries or cached frames.
+ * The commit-ref answer that produced `burst` already proved the daemon's session was live for
+ * this call and generation; from then on the client's own live gate (`enabled`) decides, with no
+ * `/v2/debug` round trips on the hot path.
+ */
 export async function screenSightImages(input: {
   bridge: Reader;
   burst: ScreenSightV2RefManifest;
   turn: ScreenSightUtteranceRef;
+  liveState?: ScreenSightV2LiveState | null;
   enabled: () => boolean;
   signal: AbortSignal;
   started: number;
 }): Promise<Images> {
   const { bridge, burst, turn, enabled, signal, started } = input;
+  const liveState = input.liveState !== undefined ? input.liveState : burst.liveState;
+  const uiaTarget =
+    burst.cursorFocusLabel || burst.cursorFocusType
+      ? {
+          controlType: burst.cursorFocusType ?? "",
+          name: burst.cursorFocusLabel ?? "",
+        }
+      : undefined;
+  const captureMode =
+    liveState?.state === "paused_private"
+      ? "privacy_paused"
+      : (burst.captureMode ?? (burst.keyframes.length > 1 ? "motion_burst" : "ambient_still"));
+  recordScreenSightTelemetry({
+    captureMode,
+    ...(burst.refersToScreen !== undefined ? { refersToScreen: burst.refersToScreen } : {}),
+    ...(burst.needsMotionBurst !== undefined ? { needsMotionBurst: burst.needsMotionBurst } : {}),
+    ...(burst.jevMs !== undefined ? { jevMs: burst.jevMs } : {}),
+    ...(uiaTarget ? { uiaTarget } : {}),
+    activeSurface: useScreenThreadStore.getState().activeSurface,
+  });
   const deadline = started + SCREEN_SIGHT_V2_HELPER_PREVIEW_TIMEOUT_MS;
   const controller = new AbortController();
   const current = () =>
@@ -65,24 +108,11 @@ export async function screenSightImages(input: {
     !controller.signal.aborted &&
     performance.now() < deadline &&
     enabled() &&
-    bridge.isV2();
-  const active = async () => {
-    if (!current()) return false;
-    const status = await bridge.debug();
-    return (
-      current() &&
-      status?.callId === turn.callId &&
-      status.trigger.lastUtterance?.callId === turn.callId &&
-      status.trigger.lastUtterance.generation === turn.generation &&
-      !status.pausedReason &&
-      (status.state === "ambient" || status.state === "burst")
-    );
-  };
+    bridge.isV2() &&
+    screenSightLiveStateAllows(liveState, turn);
   const read = async (): Promise<Images> => {
-    const frames = ["trigger", "peak"].flatMap((role) =>
-      burst.keyframes.filter((frame) => frame.role === role).slice(0, 1),
-    );
-    if (!frames.length || !(await active())) return [];
+    const frames = screenSightVisionFrames(burst);
+    if (!frames.length || !current()) return [];
     const images = await Promise.all(
       frames.map(async ({ filename, role }) => {
         const asset = await bridge.getRefAssetBlob(burst.refId, filename, controller.signal);
@@ -94,7 +124,7 @@ export async function screenSightImages(input: {
       }),
     );
     // The caller may have focused a private field, switched calls or opted out during decode.
-    return (await active()) ? images.filter((image) => image !== null) : [];
+    return current() ? images.filter((image) => image !== null) : [];
   };
   const abort = () => controller.abort();
   const timer = setTimeout(abort, Math.max(0, deadline - performance.now()));

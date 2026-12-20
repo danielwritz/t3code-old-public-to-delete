@@ -8,6 +8,13 @@ import {
   type ReadoutVerdict,
 } from "../voiceReadoutGate";
 import {
+  buildCuratedBoardDigest,
+  DEFAULT_BOARD_TOKEN_BUDGET,
+  estimateBoardTokens,
+  type BoardDigestState,
+} from "./curatedBoardDigest";
+import { buildThreadAliasIndex, resolveSpokenTarget } from "./threadAliasIndex";
+import {
   boardText,
   briefText,
   cutNote,
@@ -28,6 +35,7 @@ import {
   type LookJob,
 } from "./callHelperSecondLook";
 import {
+  isTaskReviewAsk,
   matchesOpenTitle,
   readNewsTags,
   readReply,
@@ -116,6 +124,29 @@ export type CallHelperGoBackResult =
   | { readonly ok: true; readonly title: string | null }
   | { readonly ok: false };
 
+/** Result of opening or stepping through a waiting card in Design Area. */
+export type CallHelperTaskNavResult =
+  | {
+      readonly ok: true;
+      readonly key: string;
+      readonly title: string;
+      readonly position?: number | null;
+      readonly total?: number | null;
+      readonly badge?: string | null;
+    }
+  | { readonly ok: false; readonly reason?: "empty" | "not_found" | "unclear" };
+
+/** Snapshot of the currently open Design Area card and Guided Triage state. */
+export interface CallHelperActiveCard {
+  readonly key: string;
+  readonly title: string;
+  readonly ownerTitle: string | null;
+  readonly badge: string | null;
+  readonly triageActive: boolean;
+  readonly position: number | null;
+  readonly total: number | null;
+}
+
 /** Live task/question details read from a waiting thread's loaded turn items. */
 export interface LiveTaskDetails {
   readonly question?: string;
@@ -136,6 +167,23 @@ export interface CallHelperActions {
     readonly steer?: Steer;
   }) => Promise<void>;
   readonly open: (threadId: string) => void;
+  /** Opens a waiting task or decision card directly in Design Area by name, key, or top priority. */
+  readonly openTask?: (nameOrKey: string) => CallHelperTaskNavResult;
+  /** True when `nameOrKey` matches an openable waiting card in the triage queue. */
+  readonly canOpenTask?: (nameOrKey: string) => boolean;
+  /** Starts Guided Triage on the #1 highest-leverage waiting card in Design Area. */
+  readonly startTriage?: () => CallHelperTaskNavResult;
+  /** Advances Guided Triage to the next waiting card in Design Area. */
+  readonly nextTask?: () => CallHelperTaskNavResult;
+  /** Skips the current card in Guided Triage and moves to the next waiting card. */
+  readonly skipTask?: () => CallHelperTaskNavResult;
+  /** Appends draft feedback text to the open Design Area card's Ask back field (never sends). */
+  readonly appendCardNote?: (text: string) => {
+    readonly ok: boolean;
+    readonly title?: string | null;
+  };
+  /** Snapshot of the currently open Design Area card for `<board>` context. */
+  readonly activeTaskCard?: () => CallHelperActiveCard | null;
   /** Navigates back to the previous visited thread or router history entry. */
   readonly goBack?: () => CallHelperGoBackResult;
   /** The threads the user can name in this project, the call's own included. */
@@ -186,6 +234,11 @@ export interface CallHelperDeps {
     tags: ReadonlyArray<HelperTag>,
     work: ReadonlyArray<CallHelperWorkAction>,
   ) => void;
+  /**
+   * When true, renders `<board>` with `buildCuratedBoardDigest` + per-call delta state.
+   * When omitted, uses the curated digest automatically once the raw board exceeds the token budget.
+   */
+  readonly useCuratedDigest?: boolean;
 }
 
 /** One confirmed start, send, or queued action run by the call helper, with its resolved thread title. */
@@ -285,6 +338,13 @@ const STARTED_SAID =
 const FOR_ALL = /\b(all|every|everyone|each|both|same for|the rest|them too|for them)\b/i;
 const NEWS_WORK = new Set(["work-new", "work-in", "work-same", "resume"]);
 const DOES = new Set([...NEWS_WORK, "stop"]);
+const UI_ACTION_TAGS = new Set([
+  "open-task",
+  "triage-start",
+  "next-task",
+  "skip-task",
+  "card-note",
+]);
 const NOT_STARTED = "I have not started that yet. Say it again if you want it.";
 const ENDED_SAID: Readonly<Partial<Record<string, string>>> = {
   done: "was sent earlier and is done.",
@@ -296,6 +356,11 @@ const STOP_ENDED = "That request already ended.";
 const STOP_QUEUED = "Dropped it before it started.";
 const STOP_FAILED = "I couldn't reach the thread to tell it to stop.";
 const NO_BACK_HISTORY = "There's no earlier thread in this window's history yet.";
+const NO_WAITING_CARDS = "Nothing waits in Tasks right now.";
+const NO_MATCHING_CARD = "I could not find a waiting card by that name.";
+const NO_OPEN_CARD_FOR_NOTE = "Open a card first so I can add a note to it.";
+const WANTS_RAW_THREAD =
+  /\b(?:raw\s+thread|thread\s+chat|open\s+(?:the\s+)?thread|chat\s+history)\b/i;
 const LOST_LINE = "Sorry, I lost that. Could you say it again?";
 const GENERIC_QUESTION_FALLBACK = "Waiting for the user's answer to its question in the thread.";
 /** "I can't read your clipboard", "paste it into the message box": things a thread can do. */
@@ -502,6 +567,7 @@ export function createCallHelper(deps: CallHelperDeps) {
   let newsTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let looks = 0;
+  let previousDigestState: BoardDigestState | null = null;
   /** Voice lines already checked for a cut-off, by their time. */
   const seenCuts = new Set<number>();
   /** Which requests each spoken line told, by its text. */
@@ -585,7 +651,57 @@ export function createCallHelper(deps: CallHelperDeps) {
         if (visited) matches.push(visited);
       }
     }
+    if (!matches.length) {
+      const candidates = new Map<string, CallHelperThread>();
+      const addCandidate = (t: CallHelperThread) => {
+        if (!candidates.has(t.threadId)) candidates.set(t.threadId, t);
+      };
+      addCandidate(callThread);
+      for (const t of listed()) addCandidate(t);
+      for (const r of requests) {
+        if (r.threadId) addCandidate({ threadId: r.threadId, title: r.thread });
+      }
+      for (const card of actions.decisionCards?.() ?? []) {
+        const title = card.ownerTitle?.trim();
+        if (card.ownerThreadId && title) {
+          addCandidate({ threadId: card.ownerThreadId, title });
+        }
+      }
+      if (candidates.size > 0) {
+        const index = buildThreadAliasIndex({
+          threads: [...candidates.values()].map((t) => ({
+            threadId: t.threadId,
+            title: t.title,
+            ...(t.project ? { project: t.project } : {}),
+            ...(t.state ? { state: t.state } : {}),
+          })),
+        });
+        const resolved = resolveSpokenTarget(name, index, {
+          filterKind: "thread",
+          minConfidence: 0.78,
+        });
+        if (resolved.kind === "ambiguous") return "unclear";
+        if (resolved.kind === "match" && resolved.threadId) {
+          const found = candidates.get(resolved.threadId);
+          if (found) matches.push(found);
+        }
+      }
+    }
     return uniqueThread(matches);
+  };
+  const formatBoard = (snapshot: BoardInput, currentUtterance?: string): string => {
+    if (deps.useCuratedDigest === false) return boardText(snapshot);
+    const raw = deps.useCuratedDigest === true ? null : boardText(snapshot);
+    if (raw !== null && estimateBoardTokens(raw) <= DEFAULT_BOARD_TOKEN_BUDGET) {
+      return raw;
+    }
+    const digest = buildCuratedBoardDigest({
+      ...snapshot,
+      previousDigestState,
+      ...(currentUtterance ? { currentUtterance } : {}),
+    });
+    previousDigestState = digest.state;
+    return digest.text;
   };
   const board = (): BoardInput => {
     for (const r of requests) refreshQuestionDetails(r);
@@ -603,7 +719,8 @@ export function createCallHelper(deps: CallHelperDeps) {
       ? null
       : (actions.taskDetails?.(callThread.threadId) ?? null);
     const waitingCards = actions.decisionCards?.() ?? [];
-    return {
+    const activeCard = actions.activeTaskCard?.() ?? null;
+    const base: BoardInput = {
       title: callThread.title,
       screen: currentScreen,
       ...(screenHistory.length ? { screenHistory } : {}),
@@ -621,6 +738,17 @@ export function createCallHelper(deps: CallHelperDeps) {
       nowMs: deps.now(),
       clock: deps.clock,
     };
+    if (!activeCard) return base;
+    // Attached for Lane 3's `<board>` formatter (optional `activeSurface` on `BoardInput`).
+    return Object.assign({}, base, {
+      activeSurface: {
+        kind: "design-area" as const,
+        cardKey: activeCard.key,
+        cardTitle: activeCard.title,
+        ownerTitle: activeCard.ownerTitle,
+        activeView: activeCard.triageActive ? "guided-triage" : "card",
+      },
+    });
   };
   const running = (except?: Request) =>
     requests.filter((r) => r !== except && !r.handed && r.state === "working").length;
@@ -898,6 +1026,23 @@ export function createCallHelper(deps: CallHelperDeps) {
       return;
     }
     if (tag.kind === "open") {
+      if (actions.openTask && !WANTS_RAW_THREAD.test(words)) {
+        const shouldPreferCard = isTaskReviewAsk(words) || Boolean(actions.canOpenTask?.(tag.ref));
+        if (shouldPreferCard) {
+          const cardNav = actions.openTask(tag.ref);
+          if (cardNav.ok) {
+            screen = cardNav.title;
+            lastVoiceNav = { kind: "open", title: cardNav.title };
+            focus = { id: null, name: cardNav.title };
+            opened?.push(tag);
+            return;
+          }
+          if (cardNav.reason === "unclear") {
+            unclear.push(tag.ref);
+            return;
+          }
+        }
+      }
       const thread = openTarget(tag.ref);
       if (thread === "unclear") {
         unclear.push(tag.ref);
@@ -1176,8 +1321,12 @@ export function createCallHelper(deps: CallHelperDeps) {
     const offered = ownAsk?.start && SAYS_YES.test(words.trim()) ? ownAsk.start : null;
     if (ownAsk?.start) ownAsk = { text: ownAsk.text };
     const currentBoard = board();
+    const activeCard = actions.activeTaskCard?.() ?? null;
     const checkWords = lastQuiet ? `${lastQuiet} ${words}` : words;
     const hasWaitingTask = waitingTaskMatchesUtterance(currentBoard, checkWords);
+    const activeCardNote = activeCard
+      ? `\n\nOpen Design Area card: "${activeCard.title}"${activeCard.badge ? ` [${activeCard.badge}]` : ""}${activeCard.triageActive && activeCard.position && activeCard.total ? ` (Guided Triage ${activeCard.position} of ${activeCard.total})` : ""}.`
+      : "";
     const notes =
       (ownAsk
         ? `\n\nYour last turn asked the user: "${ownAsk.text}". If these words answer it, act on that answer too, also when they hold other jobs.`
@@ -1185,10 +1334,11 @@ export function createCallHelper(deps: CallHelperDeps) {
       (offered
         ? `\n\nThe user said yes to your offer to start: "${offered}". Do it now with the right work tag.`
         : "") +
+      activeCardNote +
       shortAnswerNote({ words, ownAsk: Boolean(ownAsk), lastVague, threadAsk }) +
       cutNote(cuts) +
       (items.length || asking ? `\n\n${pendingBlock(items, currentBoard)}` : "");
-    const context = `${boardText(currentBoard)}${notes}`;
+    const context = `${formatBoard(currentBoard, words)}${notes}`;
     let raw: string;
     try {
       raw = await deps.converse({ context, utterance: words }, signal);
@@ -1203,6 +1353,7 @@ export function createCallHelper(deps: CallHelperDeps) {
         afterAsk: Boolean(ownAsk),
         names: openable(),
         canOpen: (name) => openTarget(name) !== undefined,
+        canOpenTask: (name) => actions.canOpenTask?.(name) ?? false,
         hasWaitingTask,
       });
     let read = readResponse(raw);
@@ -1246,7 +1397,7 @@ export function createCallHelper(deps: CallHelperDeps) {
     // A refusal of something a thread could do: the call's own thread has the tools, so it does it.
     if (!tags.some((t) => DOES.has(t.kind)) && REFUSES.test(speech)) return handOff(words);
     // A spoken promise of work with no work in the turn: ask once more, then say what is true.
-    const promised = tags.some((t) => DOES.has(t.kind))
+    const promised = tags.some((t) => DOES.has(t.kind) || UI_ACTION_TAGS.has(t.kind))
       ? []
       : workClaims(speech, { jobs: requests, atMs, words });
     let fallback: string | null = null;
@@ -1323,10 +1474,44 @@ export function createCallHelper(deps: CallHelperDeps) {
     const stopped: Array<Request | undefined> = [];
     const stopTags: HelperTag[] = [];
     let backResult: CallHelperGoBackResult | null = null;
+    let taskFeedback: string | null = null;
     unclear = [];
+    const applyTaskNav = (tag: HelperTag, result: CallHelperTaskNavResult, emptyLine: string) => {
+      if (result.ok) {
+        screen = result.title;
+        lastVoiceNav = { kind: "open", title: result.title };
+        focus = { id: null, name: result.title };
+        ran.push(tag);
+        return;
+      }
+      if (result.reason === "unclear" && "ref" in tag) {
+        unclear.push(tag.ref);
+        return;
+      }
+      taskFeedback = result.reason === "not_found" ? NO_MATCHING_CARD : emptyLine;
+    };
     for (const tag of tags) {
       if (tag.kind === "later") {
         if (putAside(tag.ref)) ran.push(tag);
+      } else if (tag.kind === "open-task") {
+        const result = actions.openTask?.(tag.ref) ?? { ok: false, reason: "empty" };
+        applyTaskNav(tag, result, NO_WAITING_CARDS);
+      } else if (tag.kind === "triage-start") {
+        const result = actions.startTriage?.() ?? { ok: false, reason: "empty" };
+        applyTaskNav(tag, result, NO_WAITING_CARDS);
+      } else if (tag.kind === "next-task") {
+        const result = actions.nextTask?.() ?? { ok: false, reason: "empty" };
+        applyTaskNav(tag, result, NO_WAITING_CARDS);
+      } else if (tag.kind === "skip-task") {
+        const result = actions.skipTask?.() ?? { ok: false, reason: "empty" };
+        applyTaskNav(tag, result, NO_WAITING_CARDS);
+      } else if (tag.kind === "card-note") {
+        const result = actions.appendCardNote?.(tag.text) ?? { ok: false };
+        if (result.ok) {
+          ran.push(tag);
+        } else {
+          taskFeedback = NO_OPEN_CARD_FOR_NOTE;
+        }
       } else if (tag.kind === "back") {
         const result = actions.goBack?.() ?? { ok: false };
         backResult = result;
@@ -1350,6 +1535,9 @@ export function createCallHelper(deps: CallHelperDeps) {
         doWork(tag, words, split, started, did, ran);
         if (did.length > before) ran.push(tag);
       }
+    }
+    if (taskFeedback !== null && ran.length === 0 && started.length === 0 && stops.length === 0) {
+      speech = taskFeedback;
     }
     if (backResult !== null) {
       const hasOtherActions =
@@ -1583,7 +1771,7 @@ export function createCallHelper(deps: CallHelperDeps) {
       ? `\n\nYour last line asked the user: "${lookAsk}". They have not answered yet: never answer it yourself.`
       : "";
     const currentBoard = board();
-    const context = `${boardText(currentBoard)}\n\n${pendingBlock(items, currentBoard)}${open}`;
+    const context = `${formatBoard(currentBoard)}\n\n${pendingBlock(items, currentBoard)}${open}`;
     const abort = new AbortController();
     let raw: string | null = null;
     try {
@@ -1802,6 +1990,9 @@ export function createCallHelper(deps: CallHelperDeps) {
     },
 
     requests: (): ReadonlyArray<BoardRequest> => requests,
+
+    /** Snapshot of the open Design Area card and Guided Triage state, if any. */
+    activeCard: (): CallHelperActiveCard | null => actions.activeTaskCard?.() ?? null,
 
     close(): void {
       closed = true;

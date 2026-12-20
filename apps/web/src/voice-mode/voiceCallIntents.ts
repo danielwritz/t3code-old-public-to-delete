@@ -15,10 +15,71 @@ import { useScreenThreadStore } from "~/screenThread/screenThreadState";
 import { readThreadShell, readThreadShells } from "~/state/entities";
 import type { CallHelperGoBackResult } from "./assistant/callHelper/callHelper";
 import {
+  buildThreadAliasIndex,
+  extractReferenceNumbers,
+  resolveSpokenTarget,
+} from "./assistant/callHelper/threadAliasIndex";
+import {
   callMoveTarget,
+  classifyTriageIntent,
   isGoBackCommand,
   openThreadTarget,
+  type TriageSnoozePreset,
+  type VoiceTriageIntent,
 } from "./assistant/voiceInstructionsPolicy";
+
+export type { TriageSnoozePreset, VoiceTriageIntent };
+
+/**
+ * Injectable zero-LLM local navigation and guided triage actions (`true` = handled locally,
+ * `false` = fall through to thread navigation / Call Helper).
+ */
+export interface TriageVoiceActions {
+  openTasks(): boolean;
+  startTriage(): boolean;
+  nextTask(): boolean;
+  prevTask(): boolean;
+  skipTask(): boolean;
+  snoozeTask(preset: TriageSnoozePreset): boolean;
+  openProof(): boolean;
+}
+
+/**
+ * Runs an unambiguous local navigation or guided triage intent immediately after STT finalizes,
+ * without an LLM round-trip. Returns the handled intent kind, or `null` to fall through.
+ */
+export function runVoiceTriageBySpeech(
+  words: string,
+  actions: TriageVoiceActions,
+): VoiceTriageIntent["kind"] | null {
+  const intent = classifyTriageIntent(words);
+  if (!intent) return null;
+  let handled: boolean;
+  switch (intent.kind) {
+    case "open-tasks":
+      handled = actions.openTasks();
+      break;
+    case "start-triage":
+      handled = actions.startTriage();
+      break;
+    case "next-task":
+      handled = actions.nextTask();
+      break;
+    case "prev-task":
+      handled = actions.prevTask();
+      break;
+    case "skip-task":
+      handled = actions.skipTask();
+      break;
+    case "snooze-task":
+      handled = actions.snoozeTask(intent.preset);
+      break;
+    case "open-proof":
+      handled = actions.openProof();
+      break;
+  }
+  return handled ? intent.kind : null;
+}
 import { useVoiceModeStore } from "./voiceModeStore";
 import { voiceNarrationQueue } from "./voiceNarrationQueue";
 
@@ -344,7 +405,8 @@ export function openVoiceThreadBySpeech(
   if (!target) return false;
   const everything = target.name === "everything" ? deps.everything() : null;
   if (everything) return openOnScreen(callKey, everything, deps);
-  const match = matchThreadName(target.name, deps.threads(), target.partOfTitle);
+  const liveThreads = deps.threads();
+  const match = matchThreadName(target.name, liveThreads, target.partOfTitle);
   if (match.kind === "one") return openOnScreen(callKey, match.thread, deps);
   if (match.kind === "two") {
     const [first, second] = match.threads;
@@ -362,6 +424,49 @@ export function openVoiceThreadBySpeech(
       m(msg`${{ title: archived.thread.title }} is archived, so I can't open it.`),
     );
     return true;
+  }
+  if (liveThreads.length > 0) {
+    const aliasIndex = buildThreadAliasIndex({
+      threads: liveThreads.map((thread) => ({
+        threadId: scopedThreadKey(thread.threadRef),
+        title: thread.title,
+      })),
+    });
+    const hasRef = extractReferenceNumbers(target.name).length > 0;
+    const resolved = resolveSpokenTarget(target.name, aliasIndex, {
+      filterKind: "thread",
+    });
+    if (resolved.kind === "match" && resolved.threadId) {
+      if (target.partOfTitle || hasRef || resolved.matchedBy === "exact-title") {
+        const found = liveThreads.find(
+          (thread) => scopedThreadKey(thread.threadRef) === resolved.threadId,
+        );
+        if (found) return openOnScreen(callKey, found, deps);
+      }
+    } else if (resolved.kind === "ambiguous" && (target.partOfTitle || hasRef)) {
+      const [firstCandidate, secondCandidate] = resolved.candidates;
+      const first = firstCandidate?.threadId
+        ? liveThreads.find(
+            (thread) => scopedThreadKey(thread.threadRef) === firstCandidate.threadId,
+          )
+        : undefined;
+      const second = secondCandidate?.threadId
+        ? liveThreads.find(
+            (thread) => scopedThreadKey(thread.threadRef) === secondCandidate.threadId,
+          )
+        : undefined;
+      if (first && second) {
+        pendingChoices.set(callKey, {
+          threads: [first, second],
+          until: now + CHOICE_WAIT_MS,
+        });
+        deps.announce(
+          callKey,
+          m(msg`Did you mean ${{ first: first.title }} or ${{ second: second.title }}?`),
+        );
+        return true;
+      }
+    }
   }
   return false;
 }

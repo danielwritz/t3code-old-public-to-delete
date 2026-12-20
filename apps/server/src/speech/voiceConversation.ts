@@ -3,6 +3,7 @@ import {
   defaultInstanceIdForDriver,
   type EnvironmentVoiceConverseRequest,
   type EnvironmentVoiceConverseResult,
+  type EnvironmentVoiceConverseStreamEvent,
   isProviderAvailable,
   isProviderTextGenerationCapable,
   type ModelSelection,
@@ -14,25 +15,36 @@ import {
   type VoiceConverseHelper,
   VOICE_IMAGE_MAX_BYTES,
 } from "@t3tools/contracts";
-import type { VoiceSession } from "@t3tools/provider-core/server/textGeneration";
+import type {
+  TextGenerationUsage,
+  VoiceSession,
+} from "@t3tools/provider-core/server/textGeneration";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { ClaudeVoiceSession } from "../textGeneration/ClaudeVoiceSession.ts";
+import {
+  ClaudeVoiceSession,
+  type VoiceDeltaHandler,
+} from "../textGeneration/ClaudeVoiceSession.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { SpeechOperationError } from "./SpeechService.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
+const isTextGenerationError = Schema.is(TextGenerationError);
 /** A session's history grows every turn; a fresh one replaces it after this many turns. */
 export const VOICE_SESSION_MAX_TURNS = 12;
 /** A browser that vanishes never says goodbye; its session ends after this long unused. */
@@ -152,6 +164,10 @@ export class VoiceConversation extends Context.Service<
     readonly converse: (
       input: EnvironmentVoiceConverseRequest,
     ) => Effect.Effect<EnvironmentVoiceConverseResult, SpeechOperationError>;
+    /** Streams incremental delta frames followed by a final done (or error) frame. */
+    readonly converseStream: (
+      input: EnvironmentVoiceConverseRequest,
+    ) => Stream.Stream<EnvironmentVoiceConverseStreamEvent>;
     /** Instructions open the session early; null closes it. */
     readonly session: (input: {
       readonly sessionId: string;
@@ -161,12 +177,35 @@ export class VoiceConversation extends Context.Service<
   }
 >()("t3/speech/voiceConversation") {}
 
+const isSessionAlive = (open: OpenSession) =>
+  !(open.session instanceof ClaudeVoiceSession) || open.session.isAlive();
+
+const formatConverseResult = (
+  input: EnvironmentVoiceConverseRequest,
+  open: OpenSession,
+  warm: boolean,
+  answer: { readonly text: string; readonly usage?: TextGenerationUsage | undefined },
+  durationMs: number,
+): EnvironmentVoiceConverseResult => {
+  // The client reads the call helper's tags, so a later rule change needs no new server.
+  const read =
+    input.helper === "call"
+      ? { speech: "", action: "none" as const, hold: false, text: answer.text }
+      : parseVoiceReply(answer.text);
+  return {
+    ...read,
+    usage: answer.usage ? { ...answer.usage, model: open.modelSelection.model, durationMs } : null,
+    warm,
+  };
+};
+
 const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const layerScope = yield* Effect.scope;
   const sessions = new Map<string, OpenSession>();
+  const closedGeneration = new Map<string, number>();
   const lock = yield* Semaphore.make(1);
   const nowMs = Effect.map(DateTime.now, DateTime.toEpochMillis);
 
@@ -186,48 +225,72 @@ const make = Effect.gen(function* () {
     return { modelSelection, claude: provider?.driver === CLAUDE };
   });
 
+  const openSessionLocked = Effect.fn("VoiceConversation.openSessionLocked")(function* (
+    sessionId: string,
+    instructions: string,
+    helper: VoiceConverseHelper | undefined,
+  ) {
+    const { modelSelection, claude } = yield* modelFor(helper);
+    const key = `${claude}/${modelSelection.instanceId}/${modelSelection.model}\n${instructions}`;
+    const existing = sessions.get(sessionId);
+    if (existing?.key === key && isSessionAlive(existing)) return { open: existing, warm: true };
+    if (existing) yield* closeSession(sessionId, existing);
+    if (sessions.size >= MAX_SESSIONS) {
+      const oldest = [...sessions].toSorted(([, a], [, b]) => a.lastUsedMs - b.lastUsedMs)[0];
+      if (oldest) yield* closeSession(oldest[0], oldest[1]);
+    }
+    const scope = yield* Scope.fork(layerScope);
+    const generate = textGeneration.openVoiceSession;
+    const session = yield* (
+      generate
+        ? generate({ instructions, modelSelection, scope })
+        : Effect.fail(
+            new TextGenerationError({
+              operation: "openVoiceSession",
+              detail: "This server cannot answer in a voice call.",
+            }),
+          )
+    ).pipe(Effect.tapError(() => Scope.close(scope, Exit.void)));
+    const open: OpenSession = {
+      key,
+      modelSelection,
+      scope,
+      session,
+      claude,
+      turns: 0,
+      lastUsedMs: yield* nowMs,
+    };
+    sessions.set(sessionId, open);
+    return { open, warm: false };
+  });
+
   /** The call's session for these instructions, opening one when there is none. */
   const sessionFor = (
     sessionId: string,
     instructions: string,
     helper: VoiceConverseHelper | undefined,
+  ) => lock.withPermits(1)(openSessionLocked(sessionId, instructions, helper));
+
+  /**
+   * After a client cancel / barge-in interrupts a turn, re-warm a clean replacement session in the
+   * background only if the call itself has not been closed and no newer session took its place.
+   */
+  const rewarmAfterInterrupt = (
+    sessionId: string,
+    instructions: string,
+    helper: VoiceConverseHelper | undefined,
+    generation: number,
   ) =>
-    lock.withPermits(1)(
-      Effect.gen(function* () {
-        const { modelSelection, claude } = yield* modelFor(helper);
-        const key = `${claude}/${modelSelection.instanceId}/${modelSelection.model}\n${instructions}`;
-        const existing = sessions.get(sessionId);
-        if (existing?.key === key) return { open: existing, warm: true };
-        if (existing) yield* closeSession(sessionId, existing);
-        if (sessions.size >= MAX_SESSIONS) {
-          const oldest = [...sessions].toSorted(([, a], [, b]) => a.lastUsedMs - b.lastUsedMs)[0];
-          if (oldest) yield* closeSession(oldest[0], oldest[1]);
-        }
-        const scope = yield* Scope.fork(layerScope);
-        const generate = textGeneration.openVoiceSession;
-        const session = yield* (
-          generate
-            ? generate({ instructions, modelSelection, scope })
-            : Effect.fail(
-                new TextGenerationError({
-                  operation: "openVoiceSession",
-                  detail: "This server cannot answer in a voice call.",
-                }),
-              )
-        ).pipe(Effect.tapError(() => Scope.close(scope, Exit.void)));
-        const open: OpenSession = {
-          key,
-          modelSelection,
-          scope,
-          session,
-          claude,
-          turns: 0,
-          lastUsedMs: yield* nowMs,
-        };
-        sessions.set(sessionId, open);
-        return { open, warm: false };
-      }),
-    );
+    lock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          if ((closedGeneration.get(sessionId) ?? 0) !== generation) return;
+          const existing = sessions.get(sessionId);
+          if (existing && isSessionAlive(existing)) return;
+          yield* openSessionLocked(sessionId, instructions, helper);
+        }),
+      )
+      .pipe(Effect.ignore, Effect.forkIn(layerScope));
 
   const reply = Effect.fn("VoiceConversation.reply")(function* (
     sessionId: string,
@@ -235,30 +298,57 @@ const make = Effect.gen(function* () {
     message: string,
     helper: VoiceConverseHelper | undefined,
     images: VoiceImages = [],
+    onDelta?: VoiceDeltaHandler,
   ) {
+    const generation = closedGeneration.get(sessionId) ?? 0;
     const first = yield* sessionFor(sessionId, instructions, helper);
     const { session, claude } = first.open;
+    let emittedDelta = false;
+    const emitDelta: VoiceDeltaHandler | undefined = onDelta
+      ? (delta) => {
+          emittedDelta = true;
+          return onDelta(delta);
+        }
+      : undefined;
     const sendImages =
       helper === "call" && claude && session instanceof ClaudeVoiceSession
-        ? session.replyWithImages
+        ? emitDelta
+          ? session.replyStreamWithImages
+          : session.replyWithImages
         : undefined;
     const sizes = sendImages && images.length <= 2 ? images.map(imageSize) : [];
-    const visual = sendImages && sizes.length > 0 && sizes.every(Boolean);
-    const result = visual ? sendImages(message, images) : session.reply(message);
+    const visual = Boolean(sendImages && sizes.length > 0 && sizes.every(Boolean));
+    const runText = (target: VoiceSession) =>
+      emitDelta && target instanceof ClaudeVoiceSession
+        ? target.replyStream(message, emitDelta)
+        : target.reply(message);
+    const result =
+      visual && session instanceof ClaudeVoiceSession
+        ? emitDelta && session.replyStreamWithImages
+          ? session.replyStreamWithImages(message, images, emitDelta)
+          : session.replyWithImages!(message, images)
+        : runText(session);
     const answered = yield* result.pipe(
       Effect.map((answer) => ({ ...first, answer })),
-      // Retry a dead warm session or a rejected image once, always with just the text.
+      // Retry a dead warm session or a rejected image once (only before any delta went out), always
+      // with just the text.
       Effect.catch((error) =>
-        first.warm || visual
+        (first.warm || visual) && !emittedDelta
           ? closeSession(sessionId, first.open).pipe(
               Effect.andThen(sessionFor(sessionId, instructions, helper)),
               Effect.flatMap((fresh) =>
-                fresh.open.session
-                  .reply(message)
-                  .pipe(Effect.map((answer) => ({ ...fresh, answer }))),
+                runText(fresh.open.session).pipe(Effect.map((answer) => ({ ...fresh, answer }))),
               ),
             )
           : closeSession(sessionId, first.open).pipe(Effect.andThen(Effect.fail(error))),
+      ),
+      // A normal client cancel / barge-in ends the in-flight process so its late reply never leaks,
+      // then re-warms a clean replacement in the background so the next turn recovers warmly.
+      Effect.onInterrupt(() =>
+        closeSession(sessionId, first.open).pipe(
+          Effect.andThen(rewarmAfterInterrupt(sessionId, instructions, helper, generation)),
+          Effect.ignore,
+        ),
       ),
     );
     const { open } = answered;
@@ -305,27 +395,56 @@ const make = Effect.gen(function* () {
             converseMs: durationMs,
           });
         }
-        // The client reads the call helper's tags, so a later rule change needs no new server.
-        const read =
-          input.helper === "call"
-            ? { speech: "", action: "none" as const, hold: false, text: answer.text }
-            : parseVoiceReply(answer.text);
-        return {
-          ...read,
-          usage: answer.usage
-            ? { ...answer.usage, model: open.modelSelection.model, durationMs }
-            : null,
-          warm,
-        };
+        return formatConverseResult(input, open, warm, answer, durationMs);
       },
       Effect.mapError((cause) => new SpeechOperationError({ operation: "converse", cause })),
     ),
+    converseStream: (input) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const queue = yield* Queue.unbounded<EnvironmentVoiceConverseStreamEvent, Cause.Done>();
+          yield* Effect.gen(function* () {
+            const startedAt = yield* nowMs;
+            const { open, warm, answer, imageCount, imageBytes } = yield* reply(
+              input.sessionId,
+              input.instructions,
+              voiceTurnMessage(input),
+              input.helper,
+              input.images,
+              (text) => Queue.offer(queue, { type: "delta", text }).pipe(Effect.asVoid),
+            );
+            const durationMs = (yield* nowMs) - startedAt;
+            if (input.helper === "call") {
+              yield* Effect.logDebug("Call Helper stream turn", {
+                imageCount,
+                imageBytes,
+                converseMs: durationMs,
+              });
+            }
+            yield* Queue.offer(queue, {
+              type: "done",
+              result: formatConverseResult(input, open, warm, answer, durationMs),
+            });
+          }).pipe(
+            Effect.catch((cause) =>
+              Queue.offer(queue, {
+                type: "error",
+                detail: isTextGenerationError(cause) ? cause.detail : "Voice conversation failed.",
+              }).pipe(Effect.asVoid),
+            ),
+            Effect.ensuring(Queue.end(queue)),
+            Effect.forkScoped,
+          );
+          return Stream.fromQueue(queue);
+        }),
+      ),
     session: Effect.fn("VoiceConversation.session")(
       function* ({ sessionId, instructions, helper }) {
         if (instructions !== null) {
           yield* sessionFor(sessionId, instructions, helper);
           return;
         }
+        closedGeneration.set(sessionId, (closedGeneration.get(sessionId) ?? 0) + 1);
         const open = sessions.get(sessionId);
         if (open) yield* closeSession(sessionId, open);
       },

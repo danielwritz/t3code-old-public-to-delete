@@ -1,6 +1,5 @@
-import { SpeechSynthesisError } from "@t3tools/contracts";
-import { decodeSpeechPcmRequestRaw } from "@t3tools/shared/speech";
 import {
+  authScopeRequiredResponse,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
@@ -10,25 +9,33 @@ import {
   type EnvironmentSpeechModels,
   type SpeechSynthesisCatalog,
   EnvironmentVoiceBodyLimit,
+  EnvironmentVoiceConverseRequest,
+  EnvironmentVoiceConverseStreamEvent,
   requiredScopesForServerSettingsPatch,
+  SpeechSynthesisError,
   TextGenerationError,
+  VOICE_CONVERSE_STREAM_PATH,
 } from "@t3tools/contracts";
+import { decodeSpeechPcmRequestRaw } from "@t3tools/shared/speech";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
   annotateEnvironmentRequest,
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import { judgeVoiceReadout } from "./voiceReadoutGate.ts";
 import * as VoiceConversation from "./voiceConversation.ts";
@@ -567,5 +574,105 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
 ).pipe(
   Layer.provide(bodyLimit),
   Layer.provide(SpeechPostProcessing.layer),
+  Layer.provide(VoiceConversation.layer),
+);
+
+const MAX_CONVERSE_STREAM_BODY_BYTES = 1024 * 1024;
+const NO_STORE_HEADERS = { "cache-control": "no-store" } as const;
+
+const decodeVoiceConverseRequest = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(EnvironmentVoiceConverseRequest),
+);
+const encodeVoiceConverseStreamEvent = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(EnvironmentVoiceConverseStreamEvent)),
+);
+
+/**
+ * `POST /api/voice/converse/stream` — Server-Sent Events stream of `{ type: "delta", text }`
+ * followed by `{ type: "done", result }` (or `{ type: "error", detail }`), backed by the shared
+ * `VoiceConversation` service. Keeps `POST /api/voice/converse` untouched for older clients.
+ */
+export const voiceConverseStreamRouteLayerFromService = Layer.unwrap(
+  Effect.gen(function* () {
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const voiceConversation = yield* VoiceConversation.VoiceConversation;
+    return HttpRouter.add(
+      "POST",
+      VOICE_CONVERSE_STREAM_PATH,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const authResult = yield* auth.authenticateHttpRequest(request).pipe(Effect.result);
+        if (authResult._tag === "Failure") {
+          const error = authResult.failure;
+          if (EnvironmentAuth.isServerAuthCredentialError(error)) {
+            const usesDpop = /^DPoP /i.test(request.headers.authorization ?? "");
+            return HttpServerResponse.jsonUnsafe(
+              {
+                code: "auth_invalid",
+                reason: EnvironmentAuth.serverAuthCredentialReason(error),
+              },
+              {
+                status: 401,
+                headers: usesDpop
+                  ? { ...NO_STORE_HEADERS, "www-authenticate": "DPoP" }
+                  : NO_STORE_HEADERS,
+              },
+            );
+          }
+          return HttpServerResponse.jsonUnsafe(
+            { code: "internal_error", reason: "internal_error" },
+            { status: 500, headers: NO_STORE_HEADERS },
+          );
+        }
+        if (!authResult.success.scopes.includes(AuthOrchestrationOperateScope)) {
+          return HttpServerResponse.jsonUnsafe(
+            {
+              code: "insufficient_scope",
+              ...authScopeRequiredResponse(AuthOrchestrationOperateScope),
+            },
+            { status: 403, headers: NO_STORE_HEADERS },
+          );
+        }
+        if (Number(request.headers["content-length"]) > MAX_CONVERSE_STREAM_BODY_BYTES) {
+          return HttpServerResponse.jsonUnsafe(
+            { code: "invalid_request", reason: "invalid_command" },
+            { status: 400, headers: NO_STORE_HEADERS },
+          );
+        }
+        const rawBody = yield* request.text.pipe(
+          Effect.provideService(
+            HttpServerRequest.MaxBodySize,
+            ByteSize.bytes(MAX_CONVERSE_STREAM_BODY_BYTES),
+          ),
+          Effect.option,
+        );
+        if (Option.isNone(rawBody)) {
+          return HttpServerResponse.jsonUnsafe(
+            { code: "invalid_request", reason: "invalid_command" },
+            { status: 400, headers: NO_STORE_HEADERS },
+          );
+        }
+        const payload = yield* decodeVoiceConverseRequest(rawBody.value).pipe(Effect.option);
+        if (Option.isNone(payload)) {
+          return HttpServerResponse.jsonUnsafe(
+            { code: "invalid_request", reason: "invalid_command" },
+            { status: 400, headers: NO_STORE_HEADERS },
+          );
+        }
+        return eventStreamResponse(
+          voiceConversation.converseStream(payload.value),
+          encodeVoiceConverseStreamEvent,
+        );
+      }),
+    );
+  }),
+);
+
+/**
+ * Drop-in `HttpRouter` route layer for `POST /api/voice/converse/stream`.
+ * Shares the exact same memoized `VoiceConversation.layer` reference as `speechHttpApiLayer` so
+ * `POST /api/voice/converse/session` pre-warms the same warm sessions used by streaming turns.
+ */
+export const voiceConverseStreamRouteLayer = voiceConverseStreamRouteLayerFromService.pipe(
   Layer.provide(VoiceConversation.layer),
 );

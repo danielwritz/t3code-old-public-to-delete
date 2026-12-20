@@ -16,6 +16,12 @@ import { mSource as m, msg } from "gt-react";
 import { getClientSettings } from "../hooks/useSettings";
 import { runEnvironmentSpeech } from "../speech/runEnvironmentSpeech";
 import { readPreparedConnection } from "../state/session";
+import { connectMediaElement } from "./audio/voiceAudioCompressor";
+import {
+  recordTurnLatency,
+  useAssistantDebugStore,
+  type TtsEngineKind,
+} from "./assistant/assistantDebugStore";
 import {
   isKokoroVoiceId,
   kokoroVoiceOrDefault,
@@ -56,6 +62,11 @@ export interface NarrationItem {
   readonly kind?: VoiceSpeakingKind;
   /** The call's fast helper is speaking: it gets its own voice. "window": the app's own line. */
   readonly speaker?: "helper" | "window";
+  /**
+   * When true and lower-priority speech is actively playing, let the current sentence finish
+   * naturally or fade out within `YIELD_FADE_MS` (400 ms) instead of hard-cutting mid-word.
+   */
+  readonly yieldAfterSentence?: boolean;
 }
 
 export interface NarrationLineEnd {
@@ -70,6 +81,8 @@ export interface NarrationLineEnd {
 const WHISPER_VOLUME = 0.32;
 const WHISPER_RATE_MULTIPLIER = 1.15;
 const MAX_PLAYBACK_RATE = 2;
+/** Maximum wait/fade time before lower-priority active speech yields to a higher-priority reply. */
+export const YIELD_FADE_MS = 400;
 
 function priorityLane(item: Omit<NarrationItem, "id">): NarrationLane {
   if (item.kind === "whisper") return "thinking_whisper";
@@ -115,12 +128,17 @@ interface PreparedAudioHandle {
     events: PlaybackEvents,
   ) => Promise<void>;
   readonly stop: () => void;
+  /** Smoothly lowers playback volume over `durationMs` while waiting for a sentence boundary yield. */
+  readonly fadeOut?: (durationMs: number) => void;
   /** Characters known to have played so far, only when measured (never 0 as a guess). */
   readonly playedChars?: () => number | undefined;
 }
 
 interface QueuedEntry {
   readonly joinedAt: number;
+  readonly enqueuedAtMs: number;
+  synthRequestedAtMs: number | null;
+  sentencePreempted: boolean;
   readonly item: NarrationItem;
   readonly effectiveText: string;
   backend: ResolvedTtsBackend;
@@ -128,12 +146,30 @@ interface QueuedEntry {
   fallbackReason: string | null;
   gated: boolean;
   readonly abort: AbortController;
+  /** Aborted when single-GPU Kokoro prep yields to a higher-priority line; recreated on retry. */
+  prepAbort: AbortController;
+  synthesisReady: boolean;
   preparedPromise: Promise<PreparedAudioHandle> | null;
+}
+
+function ttsEngineKindOf(provider: ResolvedTtsBackend["provider"]): TtsEngineKind {
+  switch (provider) {
+    case "local-kokoro":
+      return "kokoro";
+    case "local":
+      return "local";
+    case "elevenlabs":
+      return "elevenlabs";
+    case "system":
+      return "system";
+  }
 }
 
 export interface NarrationQueueDrivers {
   readonly playbackStartMs?: number;
   readonly playbackCompletionMs?: number;
+  /** Cap (ms, <= `YIELD_FADE_MS`) for sentence-boundary yield fade before interrupting active speech. */
+  readonly yieldFadeMs?: number;
   readonly startStreamSynthesis: (
     prepared: PreparedConnection,
     provider: SpeechSynthesisProvider,
@@ -219,11 +255,20 @@ function defaultStreamPlayer(
   audio.defaultPlaybackRate = speed;
   audio.playbackRate = speed;
   audio.volume = volume;
+  const loudness = connectMediaElement(audio, {
+    enabled: useVoiceModeStore.getState().settings.voiceLoudnessBoost,
+  });
   let stopLevels: (() => void) | null = null;
   let stopReference: ReturnType<typeof beginPlaybackReference>;
   let settle: (() => void) | null = null;
+  let fadeTimer: ReturnType<typeof setInterval> | null = null;
   let length = 0;
   let heard: number | undefined;
+  const clearFade = () => {
+    if (fadeTimer === null) return;
+    clearInterval(fadeTimer);
+    fadeTimer = null;
+  };
   const playedChars = () => {
     if (length && audio.currentTime > 0) {
       // currentTime is media time, already adjusted for the element's playback rate.
@@ -236,16 +281,34 @@ function defaultStreamPlayer(
     return heard;
   };
   const cleanup = (interrupted: boolean) => {
+    clearFade();
     audio.onplaying = audio.onwaiting = audio.ontimeupdate = audio.onended = audio.onerror = null;
     stopReference?.(interrupted);
     stopReference = undefined;
     stopLevels?.();
     stopLevels = null;
+    loudness.disconnect();
   };
   return {
     kind: "stream",
     reportsStart: true,
     playedChars,
+    fadeOut: (durationMs) => {
+      if (fadeTimer !== null) return;
+      const startVol = audio.volume;
+      if (startVol <= 0 || durationMs <= 0) {
+        audio.volume = 0;
+        return;
+      }
+      const steps = Math.max(1, Math.min(10, Math.round(durationMs / 40)));
+      const stepMs = Math.max(10, Math.floor(durationMs / steps));
+      let step = 0;
+      fadeTimer = setInterval(() => {
+        step++;
+        audio.volume = Math.max(0, startVol * (1 - step / steps));
+        if (step >= steps) clearFade();
+      }, stepMs);
+    },
     play: (onLevel, events) =>
       new Promise<void>((resolve, reject) => {
         settle = resolve;
@@ -549,11 +612,15 @@ export function resolveTtsBackend(input: {
 
 export class VoiceNarrationQueue {
   private readonly drivers: NarrationQueueDrivers;
+  private readonly allowKokoroProbe: boolean;
   private kokoroReprobeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped on every Kokoro answer, so a probe that started before a newer one is ignored. */
   private kokoroGeneration = 0;
+  private consecutiveKokoroTimeouts = 0;
   private probing: Promise<void> | null = null;
   private yieldPreparation: (() => void) | null = null;
+  private yieldFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private yieldFadeTarget: QueuedEntry | null = null;
   private readonly stages = new Set<(stage: NarrationStage) => void>();
   private queue: QueuedEntry[] = [];
   private activeEntry: QueuedEntry | null = null;
@@ -574,8 +641,9 @@ export class VoiceNarrationQueue {
 
   constructor(drivers: Partial<NarrationQueueDrivers> = {}) {
     this.drivers = { ...DEFAULT_DRIVERS, ...drivers };
+    this.allowKokoroProbe = Boolean(drivers.probeLocalKokoro || typeof window !== "undefined");
     // Give synchronous capability overrides precedence. Never probe the network in a Node reader.
-    if (drivers.probeLocalKokoro || typeof window !== "undefined") {
+    if (this.allowKokoroProbe) {
       this.probing = Promise.resolve().then(() => {
         if (this.kokoroGeneration === 0) return this.probeKokoro();
       });
@@ -711,10 +779,21 @@ export class VoiceNarrationQueue {
       this.cutWhispers(null);
     }
 
-    const index = this.queue.findIndex(
+    // If startup probing ran before any call opened (so reprobe was skipped), probe promptly on
+    // the first enqueued line so line 1 can still catch local Kokoro once it is ready.
+    if (
+      this.allowKokoroProbe &&
+      !this.localKokoroAvailable &&
+      !this.probing &&
+      this.kokoroReprobeTimer === null
+    ) {
+      this.probing = this.probeKokoro();
+    }
+
+    const insertIndex = this.queue.findIndex(
       (next) => NARRATION_PRIORITY[next.lane] > NARRATION_PRIORITY[lane],
     );
-    const position = index < 0 ? this.queue.length : index;
+    const position = insertIndex < 0 ? this.queue.length : insertIndex;
     const multiActive = store.sessionOrder.length > 1;
     const threadVoice = store.settings.perThreadVoice[input.threadKey]?.voiceId;
     const backend = this.resolveBackend(input);
@@ -737,6 +816,9 @@ export class VoiceNarrationQueue {
 
     const entry: QueuedEntry = {
       joinedAt: session.joinedAt,
+      enqueuedAtMs: performance.now(),
+      synthRequestedAtMs: null,
+      sentencePreempted: false,
       item: { ...input, id: `vn-${this.nextId++}`, text, ...(whisper ? { kind: "whisper" } : {}) },
       lane,
       gated: false,
@@ -744,22 +826,37 @@ export class VoiceNarrationQueue {
       effectiveText,
       backend,
       abort: new AbortController(),
+      prepAbort: new AbortController(),
+      synthesisReady: false,
       preparedPromise: null,
     };
 
-    this.queue.splice(position, 0, entry);
+    const insertedAt = this.insertByPriority(entry, false);
+    // If a lower-priority lookahead was still hitting single-GPU Kokoro, abort it so this
+    // higher-priority entry does not race it on the GPU.
+    const displaced = this.queue[insertedAt + 1];
+    if (displaced && NARRATION_PRIORITY[lane] < NARRATION_PRIORITY[displaced.lane]) {
+      this.cancelInFlightKokoroPrep(displaced);
+    }
     traceVoice("queued", entry);
     this.stage(entry, "queued");
     if (userIsTalking()) this.enterGate(entry);
     const active = this.activeEntry;
     if (active && NARRATION_PRIORITY[lane] < NARRATION_PRIORITY[active.lane]) {
       // A line still synthesizing can yield its place without losing the clip. Once
-      // playing, only the user or a direct answer can cut off a real line.
+      // playing, only the user or a higher-priority reply can preempt active speech.
       if (!this.activeHandle) {
-        this.queue.splice(position + 1, 0, active);
+        this.cancelInFlightKokoroPrep(active);
+        this.insertByPriority(active, true);
         this.activeEntry = null;
         this.yieldPreparation?.();
-      } else if (lane === "helper_reply" || lane === "user_hold") {
+      } else if (lane === "user_hold") {
+        this.interruptActive();
+      } else if (entry.item.yieldAfterSentence) {
+        entry.sentencePreempted = true;
+        this.scheduleYieldAfterSentence(active);
+      } else if (lane === "helper_reply") {
+        entry.sentencePreempted = true;
         this.interruptActive();
       }
     }
@@ -770,6 +867,71 @@ export class VoiceNarrationQueue {
     return true;
   }
 
+  /**
+   * Lets the currently playing sentence finish cleanly if it ends within `fadeMs` (default 400 ms),
+   * or fades and interrupts it at that deadline so higher-priority speech never waits behind chatter.
+   */
+  yieldAfterSentence(fadeMs?: number): boolean {
+    if (!this.activeEntry || !this.activeHandle) return false;
+    this.scheduleYieldAfterSentence(this.activeEntry, fadeMs);
+    return true;
+  }
+
+  private insertByPriority(entry: QueuedEntry, beforeSameLane: boolean): number {
+    const entryPriority = NARRATION_PRIORITY[entry.lane];
+    const index = this.queue.findIndex((next) =>
+      beforeSameLane
+        ? NARRATION_PRIORITY[next.lane] >= entryPriority
+        : NARRATION_PRIORITY[next.lane] > entryPriority,
+    );
+    const position = index < 0 ? this.queue.length : index;
+    this.queue.splice(position, 0, entry);
+    return position;
+  }
+
+  /** Aborts an in-flight local Kokoro HTTP request so single-GPU Kokoro never races itself. */
+  private cancelInFlightKokoroPrep(entry: QueuedEntry): void {
+    if (
+      !entry.preparedPromise ||
+      entry.synthesisReady ||
+      entry.backend.provider !== "local-kokoro"
+    ) {
+      return;
+    }
+    entry.prepAbort.abort(new DOMException("Kokoro preparation yielded.", "AbortError"));
+    entry.prepAbort = new AbortController();
+    entry.preparedPromise = null;
+  }
+
+  private clearYieldFadeTimer(): void {
+    if (this.yieldFadeTimer !== null) {
+      clearTimeout(this.yieldFadeTimer);
+      this.yieldFadeTimer = null;
+    }
+    this.yieldFadeTarget = null;
+  }
+
+  private scheduleYieldAfterSentence(target: QueuedEntry, fadeMs?: number): void {
+    if (this.yieldFadeTarget === target && this.yieldFadeTimer !== null) return;
+    this.clearYieldFadeTimer();
+    const limitMs = Math.max(
+      0,
+      Math.min(YIELD_FADE_MS, fadeMs ?? this.drivers.yieldFadeMs ?? YIELD_FADE_MS),
+    );
+    if (limitMs === 0) {
+      if (this.activeEntry === target && this.activeHandle) this.interruptActive();
+      return;
+    }
+    this.yieldFadeTarget = target;
+    this.activeHandle?.fadeOut?.(limitMs);
+    this.yieldFadeTimer = setTimeout(() => {
+      this.clearYieldFadeTimer();
+      if (this.activeEntry === target && this.activeHandle) {
+        this.interruptActive();
+      }
+    }, limitMs);
+  }
+
   private enterGate(entry: QueuedEntry) {
     if (entry.gated) return;
     entry.gated = true;
@@ -777,6 +939,7 @@ export class VoiceNarrationQueue {
   }
 
   private interruptActive() {
+    this.clearYieldFadeTimer();
     const finish = this.finishActiveLine;
     this.finishActiveLine = null;
     const rawPlayed = this.activeHandle?.playedChars?.();
@@ -860,6 +1023,7 @@ export class VoiceNarrationQueue {
   /** The backend for one item from the latest settings and what this machine can do now. */
   private resolveBackend(
     item: Pick<NarrationItem, "environmentId" | "threadKey" | "speaker">,
+    allowKokoro = true,
   ): ResolvedTtsBackend {
     const settings = useVoiceModeStore.getState().settings;
     const threadVoice = settings.perThreadVoice[item.threadKey]?.voiceId;
@@ -874,7 +1038,7 @@ export class VoiceNarrationQueue {
       elevenLabsKeyAvailable: this.elevenLabsKeyAvailable,
       localModelInstalled: this.localModelInstalled,
       ...(this.installedLocalModelId ? { installedLocalModelId: this.installedLocalModelId } : {}),
-      localKokoroAvailable: this.localKokoroAvailable,
+      localKokoroAvailable: allowKokoro && this.localKokoroAvailable,
       resolveConnection: this.drivers.resolveConnection,
     });
     const sources = {
@@ -937,6 +1101,7 @@ export class VoiceNarrationQueue {
   }
 
   private async synthesize(entry: QueuedEntry) {
+    const prepSignal = entry.prepAbort.signal;
     const { settings } = useVoiceModeStore.getState();
     if (
       this.probing &&
@@ -949,19 +1114,24 @@ export class VoiceNarrationQueue {
     ) {
       // A slow/offline config endpoint must not add its entire timeout to the first word.
       const grace = Promise.withResolvers<void>();
-      const timer = setTimeout(grace.resolve, 120);
+      const timer = setTimeout(grace.resolve, 350);
       await Promise.race([this.probing, grace.promise]);
       clearTimeout(timer);
       entry.abort.signal.throwIfAborted();
+      prepSignal.throwIfAborted();
     }
     const backend = this.resolveBackend(entry.item);
     entry.backend = backend;
     if (!isWhisper(entry)) traceCall(entry.item.threadKey, "synthesis", entry);
+    entry.synthRequestedAtMs ??= performance.now();
     this.stage(entry, "synthesis_requested");
     const handle = await (backend.provider === "local-kokoro"
-      ? this.prepareLocalKokoroOrFallback(entry, backend)
-      : this.prepareWithBackend(entry, backend));
-    if (!entry.abort.signal.aborted) this.stage(entry, "synthesis_ready");
+      ? this.prepareLocalKokoroOrFallback(entry, backend, prepSignal)
+      : this.prepareWithBackend(entry, backend, prepSignal));
+    if (!entry.abort.signal.aborted && !prepSignal.aborted) {
+      entry.synthesisReady = true;
+      this.stage(entry, "synthesis_ready");
+    }
     return handle;
   }
 
@@ -969,24 +1139,35 @@ export class VoiceNarrationQueue {
   private async prepareLocalKokoroOrFallback(
     entry: QueuedEntry,
     backend: ResolvedTtsBackend,
+    prepSignal: AbortSignal,
   ): Promise<PreparedAudioHandle> {
     try {
-      return await this.prepareLocalKokoro(entry, backend);
+      const handle = await this.prepareLocalKokoro(entry, backend, prepSignal);
+      this.consecutiveKokoroTimeouts = 0;
+      return handle;
     } catch (error) {
-      if (entry.abort.signal.aborted) throw error;
-      // The local voice server stopped or turned its voice off: use the next engine from now on.
-      this.setLocalKokoroAvailable(false);
-      const fallback = this.resolveBackend(entry.item);
+      if (entry.abort.signal.aborted || prepSignal.aborted) throw error;
+      const isTimeout = error instanceof DOMException && error.name === "TimeoutError";
+      if (isTimeout) {
+        // Keep Kokoro available after a single timeout (GPU cold-clock / busy worker); disable
+        // only after two consecutive timeouts so one slow sentence never traps the call on SAPI.
+        this.consecutiveKokoroTimeouts += 1;
+        if (this.consecutiveKokoroTimeouts >= 2) {
+          this.setLocalKokoroAvailable(false);
+        }
+      } else {
+        this.consecutiveKokoroTimeouts = 0;
+        // The local voice server stopped or turned its voice off: use the next engine from now on.
+        this.setLocalKokoroAvailable(false);
+      }
+      const fallback = this.resolveBackend(entry.item, false);
       entry.backend = fallback;
-      entry.fallbackReason =
-        error instanceof DOMException && error.name === "TimeoutError"
-          ? "kokoro_timeout"
-          : "kokoro_unavailable";
+      entry.fallbackReason = isTimeout ? "kokoro_timeout" : "kokoro_unavailable";
       const reason = error instanceof Error ? error.message : "Local voice unavailable.";
       useVoiceModeStore.getState().patchSession(entry.item.threadKey, {
         lastError: `${backend.label} fell back to ${fallback.label}: ${reason}`,
       });
-      return this.prepareWithBackend(entry, fallback);
+      return this.prepareWithBackend(entry, fallback, prepSignal, false);
     }
   }
 
@@ -995,6 +1176,7 @@ export class VoiceNarrationQueue {
     this.kokoroGeneration += 1;
     this.probing = null;
     this.localKokoroAvailable = available;
+    if (available) this.consecutiveKokoroTimeouts = 0;
     if (available || useVoiceModeStore.getState().sessionOrder.length === 0) {
       this.cancelKokoroReprobe();
     } else {
@@ -1028,12 +1210,14 @@ export class VoiceNarrationQueue {
   private async prepareLocalKokoro(
     entry: QueuedEntry,
     backend: ResolvedTtsBackend,
+    prepSignal: AbortSignal,
   ): Promise<PreparedAudioHandle> {
     const { effectiveText, abort } = entry;
     const whisper = isWhisper(entry);
+    const synthesisSignal = AbortSignal.any([abort.signal, prepSignal]);
     const started = await this.drivers.synthesizeLocalKokoro(
       { text: effectiveText, voice: backend.voice, speed: backend.speed },
-      abort.signal,
+      synthesisSignal,
     );
     let revoked = false;
     const revoke = () => {
@@ -1042,7 +1226,7 @@ export class VoiceNarrationQueue {
       abort.signal.removeEventListener("abort", revoke);
       started.revoke?.();
     };
-    if (abort.signal.aborted) {
+    if (abort.signal.aborted || prepSignal.aborted) {
       revoke();
       throw new Error("Narration was stopped before it played.");
     }
@@ -1062,6 +1246,7 @@ export class VoiceNarrationQueue {
     return {
       kind: inner.kind,
       reportsStart: inner.reportsStart === true,
+      ...(inner.fadeOut ? { fadeOut: inner.fadeOut } : {}),
       ...(inner.playedChars ? { playedChars: inner.playedChars } : {}),
       play: (onLevel, events) => inner.play(onLevel, events).finally(revoke),
       stop: () => {
@@ -1074,6 +1259,8 @@ export class VoiceNarrationQueue {
   private async prepareWithBackend(
     entry: QueuedEntry,
     backend: ResolvedTtsBackend,
+    prepSignal: AbortSignal = entry.prepAbort.signal,
+    tryKokoroOnFailure = true,
   ): Promise<PreparedAudioHandle> {
     const { effectiveText, abort } = entry;
     const whisper = isWhisper(entry);
@@ -1123,6 +1310,28 @@ export class VoiceNarrationQueue {
       });
     } catch (error) {
       if (abort.signal.aborted) throw error;
+      if (tryKokoroOnFailure && this.localKokoroAvailable) {
+        const settings = useVoiceModeStore.getState().settings;
+        const threadVoice = settings.perThreadVoice[entry.item.threadKey]?.voiceId;
+        const kokoroBackend: ResolvedTtsBackend = {
+          provider: "local-kokoro",
+          prepared: null,
+          model: "kokoro",
+          voice: kokoroVoiceOrDefault(threadVoice || settings.ttsVoice),
+          speed: backend.speed,
+          language: backend.language,
+          label: m(msg("Local Kokoro")),
+        };
+        try {
+          const handle = await this.prepareLocalKokoro(entry, kokoroBackend, prepSignal);
+          this.consecutiveKokoroTimeouts = 0;
+          entry.backend = kokoroBackend;
+          entry.fallbackReason = "stream_synthesis_failed";
+          return handle;
+        } catch (kokoroError) {
+          if (abort.signal.aborted || prepSignal.aborted) throw kokoroError;
+        }
+      }
       entry.backend = { ...backend, provider: "system", label: m(msg("System voice")) };
       entry.fallbackReason = "stream_synthesis_failed";
       // Graceful instant fallback to System voice so the user never gets stuck in silence.
@@ -1214,7 +1423,27 @@ export class VoiceNarrationQueue {
         // must never restart this deadline.
         const budget = 5_000 + (effectiveText.length * 150) / Math.max(0.5, entry.backend.speed);
         timer = setTimeout(timeout, this.drivers.playbackCompletionMs ?? Math.min(180_000, budget));
-        if (!isWhisper(entry)) this.lastSpokenThreadKey = item.threadKey;
+        if (!isWhisper(entry)) {
+          this.lastSpokenThreadKey = item.threadKey;
+          const debugTurnId = useAssistantDebugStore.getState().currentTurnId;
+          if (debugTurnId) {
+            const startedAtMs = performance.now();
+            const queueWaitMs =
+              entry.synthRequestedAtMs !== null
+                ? Math.max(0, Math.round(entry.synthRequestedAtMs - entry.enqueuedAtMs))
+                : 0;
+            recordTurnLatency({
+              turnId: debugTurnId,
+              wait5TtsMs: Math.max(0, Math.round(startedAtMs - entry.enqueuedAtMs)),
+              tts: {
+                engine: ttsEngineKindOf(entry.backend.provider),
+                priorityLane: entry.lane,
+                queueWaitMs,
+                ...(entry.sentencePreempted ? { sentencePreempted: true } : {}),
+              },
+            });
+          }
+        }
         traceVoice("play", entry);
         this.stage(entry, "player_started");
       },
@@ -1254,6 +1483,7 @@ export class VoiceNarrationQueue {
       if (started) abort.abort();
       finish(true, played, new Error("Voice playback failed."));
     } finally {
+      if (this.yieldFadeTarget === entry) this.clearYieldFadeTimer();
       clearTimeout(timer);
       abort.signal.removeEventListener("abort", cancel);
     }
@@ -1315,6 +1545,7 @@ export class VoiceNarrationQueue {
           this.yieldPreparation = null;
           if (!handle || this.activeEntry !== entry) continue;
           this.enterGate(entry);
+          if (this.activeEntry !== entry) continue;
           if (
             entry.abort.signal.aborted ||
             useVoiceModeStore.getState().speakerMuted ||
@@ -1324,13 +1555,14 @@ export class VoiceNarrationQueue {
             continue;
           }
           if (userIsTalking()) {
-            // The user began while this line was being made: it waits for them, ready to play.
+            // The user began while this line was being made: it waits in priority order so a
+            // higher-priority reply queued during the pause still plays first.
             this.activeEntry = null;
             if (whisper) {
               entry.abort.abort();
               handle.stop();
             } else {
-              this.queue.unshift(entry);
+              this.insertByPriority(entry, true);
             }
             this.syncCounts();
             useVoiceModeStore.getState().setSpeakingState({

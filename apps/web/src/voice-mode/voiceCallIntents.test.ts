@@ -6,8 +6,11 @@ import {
   moveVoiceCall,
   moveVoiceCallBySpeech,
   openVoiceThreadBySpeech,
+  runVoiceTriageBySpeech,
   type SpokenMoveDeps,
   type SpokenOpenDeps,
+  type TriageSnoozePreset,
+  type TriageVoiceActions,
 } from "./voiceCallIntents";
 import { useVoiceModeStore } from "./voiceModeStore";
 
@@ -324,5 +327,107 @@ describe("openVoiceThreadBySpeech", () => {
       "There's no earlier thread in this window's history yet.",
     );
     expect(empty.opened).toEqual([]);
+  });
+
+  it("resolves PR numbers and emoji-decorated titles via semantic alias fallback", async () => {
+    useVoiceModeStore.getState().resetAllForTests();
+    const callKey = useVoiceModeStore.getState().joinThread(hub);
+    const announce = vi.fn<SpokenOpenDeps["announce"]>();
+    const opened: string[] = [];
+    const prThread = thread("thread-pr-306", "PR #306 Porch Lamp review");
+    const emojiThread = thread("thread-fence", "🌿 Garden Fence");
+    const deps: SpokenOpenDeps = {
+      threads: () => [hub, prThread, emojiThread],
+      archived: () => [],
+      everything: () => hub,
+      screenThread: () => hub,
+      open: async (ref) => {
+        opened.push(ref.threadId);
+        return true;
+      },
+      announce,
+    };
+
+    expect(openVoiceThreadBySpeech(callKey, "Open PR 306", deps)).toBe(true);
+    expect(openVoiceThreadBySpeech(callKey, "Open Garden Fence", deps)).toBe(true);
+    await vi.waitFor(() => expect(opened).toEqual(["thread-pr-306", "thread-fence"]));
+  });
+});
+
+describe("runVoiceTriageBySpeech", () => {
+  function makeActions(accept = true) {
+    const calls: string[] = [];
+    const actions: TriageVoiceActions = {
+      openTasks: () => {
+        calls.push("openTasks");
+        return accept;
+      },
+      startTriage: () => {
+        calls.push("startTriage");
+        return accept;
+      },
+      nextTask: () => {
+        calls.push("nextTask");
+        return accept;
+      },
+      prevTask: () => {
+        calls.push("prevTask");
+        return accept;
+      },
+      skipTask: () => {
+        calls.push("skipTask");
+        return accept;
+      },
+      snoozeTask: (preset: TriageSnoozePreset) => {
+        calls.push(`snoozeTask:${preset}`);
+        return accept;
+      },
+      openProof: () => {
+        calls.push("openProof");
+        return accept;
+      },
+    };
+    return { actions, calls };
+  }
+
+  it.each([
+    ["open tasks", "open-tasks", "openTasks"],
+    ["show my tasks", "open-tasks", "openTasks"],
+    ["walk me through my tasks", "start-triage", "startTriage"],
+    ["highest priority task", "start-triage", "startTriage"],
+    ["start task triage", "start-triage", "startTriage"],
+    ["next task", "next-task", "nextTask"],
+    ["next one", "next-task", "nextTask"],
+    ["next approval", "next-task", "nextTask"],
+    ["previous task", "prev-task", "prevTask"],
+    ["last task", "prev-task", "prevTask"],
+    ["skip this one", "skip-task", "skipTask"],
+    ["skip for now", "skip-task", "skipTask"],
+    ["snooze this for an hour", "snooze-task", "snoozeTask:1h"],
+    ["snooze until tomorrow", "snooze-task", "snoozeTask:tomorrow"],
+    ["open design area", "open-proof", "openProof"],
+    ["show the proof", "open-proof", "openProof"],
+    ["show before and after", "open-proof", "openProof"],
+  ] as const)("executes %j -> %s (%s)", (phrase, kind, expectedCall) => {
+    const { actions, calls } = makeActions(true);
+    expect(runVoiceTriageBySpeech(phrase, actions)).toBe(kind);
+    expect(calls).toEqual([expectedCall]);
+  });
+
+  it("falls through (returns null) when the action callback declines or when guards reject the phrase", () => {
+    const declined = makeActions(false);
+    expect(runVoiceTriageBySpeech("next task", declined.actions)).toBeNull();
+    expect(declined.calls).toEqual(["nextTask"]);
+
+    const guarded = makeActions(true);
+    for (const phrase of [
+      "don't skip",
+      "not the next one",
+      "what is the next task?",
+      "skip this one and check Porch Lamp",
+    ]) {
+      expect(runVoiceTriageBySpeech(phrase, guarded.actions), phrase).toBeNull();
+    }
+    expect(guarded.calls).toEqual([]);
   });
 });

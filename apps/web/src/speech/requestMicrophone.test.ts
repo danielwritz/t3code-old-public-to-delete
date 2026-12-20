@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { requestMicrophone } from "./requestMicrophone";
+import { MICROPHONE_PROCESSING, requestMicrophone } from "./requestMicrophone";
 
 function setup(input: {
   readonly getUserMedia: ReturnType<typeof vi.fn>;
@@ -32,6 +32,41 @@ it.each(["NotFoundError"])("reopens the Linux desktop microphone once after %s",
   const restartAudioService = vi.fn().mockResolvedValue(true);
   using _env = setup({ getUserMedia, restartAudioService });
   expect(await requestMicrophone("")).toBe(stream);
-  expect(getUserMedia.mock.calls).toEqual([[{ audio: true }], [{ audio: true }]]);
+  expect(getUserMedia.mock.calls).toEqual([
+    [{ audio: MICROPHONE_PROCESSING }],
+    [{ audio: MICROPHONE_PROCESSING }],
+  ]);
   expect(restartAudioService).toHaveBeenCalledOnce();
+});
+
+it("requests explicit echo cancellation, noise suppression, and auto gain with deviceId and fallback", async () => {
+  const stream = {} as MediaStream;
+  const getUserMedia = vi
+    .fn()
+    .mockRejectedValueOnce(new DOMException("Missing mic", "OverconstrainedError"))
+    .mockResolvedValue(stream);
+  using _env = setup({ getUserMedia, platform: "win32" });
+
+  expect(await requestMicrophone("desk-mic-1")).toBe(stream);
+  expect(getUserMedia.mock.calls).toEqual([
+    [
+      {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          deviceId: { exact: "desk-mic-1" },
+        },
+      },
+    ],
+    [
+      {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      },
+    ],
+  ]);
 });

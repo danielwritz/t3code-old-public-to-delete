@@ -1,5 +1,6 @@
 // Fork-only: the board each helper turn starts with, the brief each started thread gets, and the
 // news block, ported from the approved Call Lab rules. Everything here is written from facts.
+import type { ActiveSurface } from "../../../screenThread/screenThreadState";
 import {
   asHeard,
   heardPart,
@@ -50,6 +51,8 @@ export interface BoardDecisionCard {
 export interface ScreenNow {
   readonly title: string | null;
   readonly front: boolean | null;
+  /** Optional active non-thread or overlay surface (Tasks page or open Design Area card). */
+  readonly surface?: ActiveSurface | null;
 }
 
 /** A message the user typed into the call's own thread, on the call's clock. */
@@ -62,6 +65,8 @@ export interface BoardInput {
   /** The call's own thread. */
   readonly title: string;
   readonly screen: ScreenNow | null;
+  /** Active Tasks page or open Design Area card shown in T3 Code, when any. */
+  readonly activeSurface?: ActiveSurface | null | undefined;
   /** Recently visited openable thread titles in this window, newest first (up to 6). */
   readonly screenHistory?: ReadonlyArray<string>;
   /** Set when the newest screen switch was triggered by Call Helper (`{open}` or `{back}`). */
@@ -93,8 +98,52 @@ const age = (ms: number, now: number) => {
   const s = Math.max(0, Math.round((now - ms) / 1000));
   return s < 60 ? `${s} s` : `${Math.round(s / 60)} min`;
 };
-export const screenLine = (screen: ScreenNow | null) => {
-  const title = screen?.title;
+const cleanSurfaceField = (value: string | null | undefined, max: number): string => {
+  if (!value) return "";
+  const flat = value
+    .replace(/[[\]"]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cut(flat, max);
+};
+
+/** Plain one-line description of an active Tasks or Design Area surface for `<board>`. */
+export function describeActiveSurface(surface: ActiveSurface): string {
+  const base = surface.kind === "design-area" ? "Design Area" : "Tasks";
+  const cardTitle = cleanSurfaceField(surface.cardTitle, 80);
+  const ownerTitle = cleanSurfaceField(surface.ownerTitle, 60);
+  const activeView = cleanSurfaceField(surface.activeView, 40);
+  const details: string[] = [];
+  if (ownerTitle) details.push(`from "${ownerTitle}"`);
+  if (activeView) details.push(`view: ${activeView}`);
+  const head = cardTitle ? `${base}: "${cardTitle}"` : base;
+  return details.length ? `${head} (${details.join(", ")})` : head;
+}
+
+export const screenLine = (screen: ScreenNow | null, activeSurface?: ActiveSurface | null) => {
+  const surface = activeSurface ?? screen?.surface ?? null;
+  const title = screen?.title?.trim() || null;
+  if (surface) {
+    const label = describeActiveSurface(surface);
+    if (screen?.front === false) {
+      if (surface.kind === "design-area" && title) {
+        // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
+        return `Screen: T3 not in front; last showed ${label} over "${title}"`;
+      }
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
+      return `Screen: T3 not in front; last showed ${label}`;
+    }
+    if (surface.kind === "design-area" && title) {
+      if (screen?.front === null) {
+        // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
+        return `Screen: ${label} (over thread "${title}")`;
+      }
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
+      return `Screen: ${label} (over thread "${title}", in front)`;
+    }
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
+    return `Screen: ${label} (in front)`;
+  }
   // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
   if (!title && screen?.front === false) return "Screen: T3 not in front";
   // oxlint-disable-next-line t3code/no-untranslated-copy -- model-facing English
@@ -244,7 +293,7 @@ const threadOf = (input: BoardInput, r: BoardRequest) => (r.main ? input.title :
 export function boardText(input: BoardInput): string {
   const { requests, nowMs } = input;
   const out = [`<board now="${input.clock(nowMs)}">`];
-  out.push(screenLine(input.screen));
+  out.push(screenLine(input.screen, input.activeSurface));
   const history = recentScreensLine(
     input.screenHistory,
     input.screen,

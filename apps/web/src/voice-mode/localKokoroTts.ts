@@ -18,6 +18,8 @@ export const KOKORO_VOICES: ReadonlyArray<{ readonly id: string; readonly name: 
 ];
 
 const PROBE_TIMEOUT_MS = 2_500;
+/** Default Kokoro synthesis deadline: allows single-worker GPU cold-clock & multi-clause WAV replies. */
+export const DEFAULT_KOKORO_TIMEOUT_MS = 8_000;
 const MIN_KOKORO_SPEED = 0.5;
 const MAX_KOKORO_SPEED = 2;
 const DEFAULT_KOKORO_SPEED = 1.05;
@@ -89,9 +91,16 @@ export async function synthesizeLocalKokoroWav(input: {
   signal.throwIfAborted();
   const timer = setTimeout(() => {
     controller.abort(new DOMException("Local Kokoro synthesis timed out.", "TimeoutError"));
-  }, input.timeoutMs ?? 4_000);
+  }, input.timeoutMs ?? DEFAULT_KOKORO_TIMEOUT_MS);
   const aborted = Promise.withResolvers<never>();
-  const interrupt = () => aborted.reject(signal.reason);
+  let responseBody: ReadableStream<Uint8Array> | null = null;
+  const interrupt = () => {
+    // Drop any open response stream immediately so single-GPU Kokoro stops serving stale audio.
+    if (responseBody && !responseBody.locked) {
+      void responseBody.cancel().catch(() => {});
+    }
+    aborted.reject(signal.reason);
+  };
   signal.addEventListener("abort", interrupt, { once: true });
   const request = async () => {
     const doFetch = input.fetch ?? globalThis.fetch;
@@ -106,6 +115,11 @@ export async function synthesizeLocalKokoroWav(input: {
       }),
       signal,
     });
+    responseBody = res.body;
+    if (signal.aborted) {
+      if (responseBody && !responseBody.locked) void responseBody.cancel().catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       throw new Error(
@@ -118,9 +132,12 @@ export async function synthesizeLocalKokoroWav(input: {
       input.onSourceVerified?.();
     return wav;
   };
+  const pending = request();
+  // `aborted.promise` settles first on abort/timeout; swallow any late fetch rejection from `pending`.
+  pending.catch(() => {});
   try {
     // A stalled body reader may not settle on abort. The deadline still frees the speaker.
-    return await Promise.race([request(), aborted.promise]);
+    return await Promise.race([pending, aborted.promise]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", interrupt);

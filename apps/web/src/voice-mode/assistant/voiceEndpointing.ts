@@ -14,6 +14,37 @@ export interface VoiceUtteranceRef {
 }
 
 /**
+ * Calibrated silence limits grounded in measured pause data (p50 = 350 ms, p90 = 1,200 ms,
+ * p95 = 1,550 ms): short complete commands snap at 900 ms with no stitch hold, multi-clause
+ * thoughts wait 1,450 ms, and trailing thoughts or Hold-to-Continue wait 2,800 ms.
+ */
+export const ADAPTIVE_SILENCE_CRISP_MS = 900;
+export const ADAPTIVE_SILENCE_COMPLETE_MS = 1_450;
+export const ADAPTIVE_SILENCE_TRAILING_MS = 2_800;
+export const ADAPTIVE_CRISP_MAX_WORDS = 12;
+
+export type AdaptiveSilenceTier = "crisp" | "complete" | "trailing" | "fallback";
+
+export interface AdaptiveSilenceInput {
+  readonly text: string;
+  /** True when the live recognizer has no unstable tentative tail. */
+  readonly stable: boolean;
+  /** Hold-to-Continue is active, so the user wants extra room to keep thinking. */
+  readonly holdToContinue?: boolean;
+  /** Flat silence preset used when adaptive endpointing is off or before any words arrive. */
+  readonly fallbackMs: number;
+  /** Defaults to true; when false returns `fallbackMs`. */
+  readonly enabled?: boolean;
+}
+
+export interface AdaptiveSilenceDecision {
+  readonly silenceLimitMs: number;
+  /** `0` for crisp complete commands (skip stitch hold); `null` keeps the normal stitch rule. */
+  readonly stitchGraceMs: number | null;
+  readonly tier: AdaptiveSilenceTier;
+}
+
+/**
  * Speculative preparation only (warm the model, prefetch context). It carries no action and no
  * target, so nothing downstream can treat a hint as permission to act or speak.
  */
@@ -23,6 +54,8 @@ export interface VoiceEndpointHint extends VoiceUtteranceRef {
   readonly source: "local" | "predictor";
   /** Predictor only: what to warm up for. Never a target and never a permission. */
   readonly predictedIntent?: VoiceTurnIntent;
+  /** Transcript snapshot at prepare time (advisory warmup context only, never permission to act). */
+  readonly text?: string;
 }
 
 /** An external turn predictor's output, after parsing. Untrusted and advisory. */
@@ -136,6 +169,55 @@ const QUIET_IN_CLIP = [
   /^let me (?:finish|think|read|look|see)\b/,
 ];
 const CORRECTION = /^(?:no |i mean\b|actually |sorry |wait no\b|not that\b)/;
+const MULTI_SENTENCE = /[.!?]\s+\S/;
+const CLAUSE_BREAK = /[;:]\s+\S/;
+// Two full clauses (3+ words on each side of a comma); short openers like "Yes, go ahead." stay crisp.
+const TWO_LONG_CLAUSES =
+  /\b[a-z0-9']+\s+[a-z0-9']+\s+[a-z0-9']+\s*,\s*[a-z0-9']+\s+[a-z0-9']+\s+[a-z0-9']+/i;
+
+/**
+ * Picks the end-of-turn silence limit for the live transcript: 900 ms crisp (0 ms stitch),
+ * 1,450 ms multi-clause or unstable, 2,800 ms trailing/pause/Hold-to-Continue, or `fallbackMs`.
+ */
+export function decideAdaptiveSilence(
+  input: AdaptiveSilenceInput,
+  classify: (text: string) => VoiceThoughtShape = classifyThought,
+): AdaptiveSilenceDecision {
+  if (input.enabled === false) {
+    return { silenceLimitMs: input.fallbackMs, stitchGraceMs: null, tier: "fallback" };
+  }
+  if (input.holdToContinue === true) {
+    return { silenceLimitMs: ADAPTIVE_SILENCE_TRAILING_MS, stitchGraceMs: null, tier: "trailing" };
+  }
+  const raw = input.text.trim();
+  if (raw.length === 0) {
+    return { silenceLimitMs: input.fallbackMs, stitchGraceMs: null, tier: "fallback" };
+  }
+  if (classify(raw) !== "complete") {
+    return { silenceLimitMs: ADAPTIVE_SILENCE_TRAILING_MS, stitchGraceMs: null, tier: "trailing" };
+  }
+  if (!input.stable) {
+    return { silenceLimitMs: ADAPTIVE_SILENCE_COMPLETE_MS, stitchGraceMs: null, tier: "complete" };
+  }
+  const words = normalize(raw);
+  const wordCount = words ? words.split(" ").length : 0;
+  const multiClause =
+    wordCount > ADAPTIVE_CRISP_MAX_WORDS ||
+    MULTI_SENTENCE.test(raw) ||
+    CLAUSE_BREAK.test(raw) ||
+    TWO_LONG_CLAUSES.test(raw);
+  if (!multiClause) {
+    return { silenceLimitMs: ADAPTIVE_SILENCE_CRISP_MS, stitchGraceMs: 0, tier: "crisp" };
+  }
+  return { silenceLimitMs: ADAPTIVE_SILENCE_COMPLETE_MS, stitchGraceMs: null, tier: "complete" };
+}
+
+export function adaptiveSilenceLimitMs(
+  input: AdaptiveSilenceInput,
+  classify: (text: string) => VoiceThoughtShape = classifyThought,
+): number {
+  return decideAdaptiveSilence(input, classify).silenceLimitMs;
+}
 
 /**
  * Local text only. Anything not clearly a finished request is held back: a confident predictor
@@ -180,6 +262,11 @@ export type VoiceHintInvalidation =
 export interface VoiceEndpointCoordinatorDeps {
   /** Off in the matched control arm: decisions and commits are identical, only `prepare` is skipped. */
   readonly hints: boolean;
+  /**
+   * When true, `partial()` records readiness without starting `prepare()` immediately; the caller
+   * invokes `prepareIfReady(callId)` once silence reaches the speculative-prep window (~500 ms).
+   */
+  readonly deferPrepare?: boolean;
   readonly prepare: (hint: VoiceEndpointHint, signal: AbortSignal) => void;
   /** The only way an utterance leaves the coordinator; runs at most once per call generation. */
   readonly commit: (utterance: VoiceFinalUtterance) => void;
@@ -218,7 +305,10 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
   /** Bumps on every focus change; `speechStart` records the value when an utterance began. */
   let focusEpoch = 0;
   const startEpoch = new Map<string, number>();
-  const localReady = new Map<string, VoiceUtteranceRef>();
+  const localReady = new Map<
+    string,
+    { readonly ref: VoiceUtteranceRef; readonly route: "reply" | "status"; readonly text: string }
+  >();
   const genKey = (ref: VoiceUtteranceRef) => `${ref.callId}:${ref.generation}`;
   const blocked = new Map<string, number>();
 
@@ -247,7 +337,26 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
     latest.set(ref.callId, ref);
     const hint = hints.get(ref.callId);
     if (hint && !sameRef(hint.hint, ref)) dropHint(ref.callId);
+    const ready = localReady.get(ref.callId);
+    if (ready && !sameRef(ready.ref, ref)) localReady.delete(ref.callId);
     return blocked.get(ref.callId) !== ref.generation;
+  };
+
+  const startLocalHintIfReady = (callId: string): boolean => {
+    if (!deps.hints) return false;
+    const ready = localReady.get(callId);
+    const seen = latest.get(callId);
+    if (!ready || !seen || !sameRef(ready.ref, seen)) return false;
+    if (blocked.get(callId) === ready.ref.generation || isCommitted(ready.ref)) return false;
+    const active = hints.get(callId);
+    if (active && sameRef(active.hint, ready.ref)) return false;
+    startHint(ready.ref, {
+      kind: "prepare",
+      route: ready.route,
+      source: "local",
+      text: ready.text,
+    });
+    return true;
   };
 
   return {
@@ -265,10 +374,15 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
     /** A stable, complete partial may start preparation, never more. */
     partial(ref: VoiceUtteranceRef, input: VoiceEndpointInput): void {
       if (!advance(ref) || isCommitted(ref) || decideEndpoint(input, classify) !== "commit") return;
-      localReady.set(ref.callId, ref);
-      if (!deps.hints || hints.has(ref.callId)) return;
       const route = /\bstatus\b/i.test(input.text) ? "status" : "reply";
-      startHint(ref, { kind: "prepare", route, source: "local" });
+      localReady.set(ref.callId, { ref, route, text: input.text.trim() });
+      if (deps.deferPrepare) return;
+      startLocalHintIfReady(ref.callId);
+    },
+
+    /** Fires speculative preparation once silence reaches the prep window (~500 ms) for ready text. */
+    prepareIfReady(callId: string): boolean {
+      return startLocalHintIfReady(callId);
     },
 
     /**
@@ -282,7 +396,7 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
       if (!deps.hints || !prediction || !seen || !sameRef(seen, ref)) return;
       // Confidence alone never prepares: the local check must already call this text finished.
       const ready = localReady.get(ref.callId);
-      if (!ready || !sameRef(ready, ref)) return;
+      if (!ready || !sameRef(ready.ref, ref)) return;
       if (blocked.get(ref.callId) === ref.generation || isCommitted(ref)) return;
       if (hints.get(ref.callId)?.hint.source === "predictor") return;
       if (prediction.turn !== "ready" || prediction.turnP < minP || prediction.intentP < minP)
@@ -294,6 +408,7 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
         route,
         source: "predictor",
         predictedIntent: prediction.intent,
+        text: ready.text,
       });
     },
 
@@ -301,12 +416,13 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
     final(ref: VoiceUtteranceRef, input: VoiceEndpointInput): VoiceEndpointVerdict {
       if (!advance(ref)) return "discard";
       const verdict = decideEndpoint(input, classify);
-      if (verdict === "discard") dropHint(ref.callId);
+      if (verdict === "discard" || verdict === "hold") dropHint(ref.callId);
       if (verdict !== "commit") return verdict;
       if (isCommitted(ref)) return "discard";
       committed.set(ref.callId, ref);
       // The matching hint's preparation is kept for this commit; it is not aborted.
       hints.delete(ref.callId);
+      localReady.delete(ref.callId);
       deps.commit({ ...ref, text: input.text.trim() });
       return verdict;
     },
@@ -329,12 +445,14 @@ export function createVoiceEndpointCoordinator(deps: VoiceEndpointCoordinatorDep
     /** Any focus change, including a return to the same call. Kills every pending hint. */
     focusChanged(): void {
       focusEpoch += 1;
+      localReady.clear();
       for (const callId of hints.keys()) dropHint(callId);
     },
 
     /** Kills the call's hint. Mute and cancel also refuse any later commit of that generation. */
     invalidate(callId: string, reason: VoiceHintInvalidation): void {
       dropHint(callId);
+      localReady.delete(callId);
       const seen = latest.get(callId);
       if ((reason === "mute" || reason === "cancel") && seen) blocked.set(callId, seen.generation);
     },

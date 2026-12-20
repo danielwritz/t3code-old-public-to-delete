@@ -47,7 +47,7 @@ const makeQuestion = (runId: string, request: Schema.Json): WorkflowQuestion => 
 });
 
 describe("WorkflowDecisionCards Design Area context (#196)", () => {
-  it("passes card links, body above pictures, and one-way reason into Design Area while keeping clickOnly locked", async () => {
+  it("passes card links, body, and 2-step clickable one-way confirm into Design Area while blocking keys and Suggested badges", async () => {
     const submitted: WorkflowAnswerPayload[] = [];
     const groups = workflowDecisionCards(env, {
       runs: [makeRun("gate-1", "Garden gate")],
@@ -103,15 +103,20 @@ describe("WorkflowDecisionCards Design Area context (#196)", () => {
       .toBeVisible();
     await expect
       .element(area.getByRole("note"))
-      .toHaveTextContent(
-        "One-way action: buttons stay locked here. Pick your choice on the card in Tasks, then click Confirm.",
-      );
-    await expect.element(area.getByRole("button", { name: "Choose Place order" })).toBeDisabled();
-    await expect.element(area.getByRole("button", { name: "Choose Hold" })).toBeDisabled();
+      .toHaveTextContent("One-way action: pick a choice, then click Confirm. Keys never answer.");
     await expect.element(area.getByText("Suggested")).not.toBeInTheDocument();
 
+    // Negative case: keyboard shortcuts never arm or confirm a one-way card.
     await userEvent.keyboard("1");
     expect(submitted).toEqual([]);
+    expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+
+    // Step 1 arms without submitting; Step 2 Confirm submits once.
+    await area.getByRole("button", { name: "Choose Place order" }).click();
+    expect(submitted).toEqual([]);
+    await expect.element(area.getByRole("button", { name: 'Confirm "Place order"' })).toBeVisible();
+    await area.getByRole("button", { name: 'Confirm "Place order"' }).click();
+    expect(submitted).toEqual([{ runId: "gate-1", name: "decision", choice: "Place order" }]);
   });
 
   it("shows no links and no one-way line on a pick card without links", async () => {
@@ -162,7 +167,7 @@ describe("WorkflowDecisionCards Design Area context (#196)", () => {
     expect(submitted).toEqual([{ runId: "shed-1", name: "decision", choice: "Cedar" }]);
   });
 
-  it("keeps inline /tasks one-way Design Area locked against key 1 and clicks, and reveals the card via Show card", async () => {
+  it("confirms inline /tasks one-way Design Area in 2 clicks while blocking key 1 and keeping Speak note to card reachable", async () => {
     const submitted: WorkflowAnswerPayload[] = [];
     const groups = workflowDecisionCards(env, {
       runs: [makeRun("gate-inline", "Garden gate")],
@@ -207,40 +212,31 @@ describe("WorkflowDecisionCards Design Area context (#196)", () => {
     expect(area).not.toBeNull();
     await expect
       .element(screen.getByRole("note"))
-      .toHaveTextContent(
-        "One-way action: buttons stay locked here. Open the card to pick and confirm.",
-      );
+      .toHaveTextContent("One-way action: pick a choice, then click Confirm. Keys never answer.");
     await expect.element(screen.getByText("Suggested")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByLabelText("Speak note to card"))
+      .toHaveAttribute("data-card-note-input", "true");
 
-    const firstChoice = screen.getByRole("button", { name: "Choose Place order" });
-    const secondChoice = screen.getByRole("button", { name: "Choose Hold" });
-    await expect.element(firstChoice).toBeDisabled();
-    await expect.element(secondChoice).toBeDisabled();
-
-    // Clicking disabled buttons and pressing key 1 after focusing the area must submit nothing.
-    (firstChoice.element() as HTMLButtonElement).click();
-    (secondChoice.element() as HTMLButtonElement).click();
+    // Pressing key 1 after focusing the area must neither arm nor submit.
     area.focus();
     await userEvent.keyboard("1");
     expect(submitted).toEqual([]);
+    expect(area.querySelector("[data-design-one-way-confirm]")).toBeNull();
 
-    // Show card reveals the existing card controls with Choose + Confirm and no pre-select.
-    await screen.getByRole("button", { name: "Show card" }).click();
-    await expect.element(screen.getByText("Recommended")).not.toBeInTheDocument();
-    await screen.getByRole("button", { name: "Place order" }).click();
-    await expect.element(screen.getByText("Confirm Place order?")).toBeVisible();
+    // Step 1 arms inline confirm without submitting; Cancel disarms cleanly.
+    await screen.getByRole("button", { name: "Choose Place order" }).click();
+    await expect
+      .element(screen.getByRole("button", { name: 'Confirm "Place order"' }))
+      .toBeVisible();
+    expect(submitted).toEqual([]);
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    expect(area.querySelector("[data-design-one-way-confirm]")).toBeNull();
     expect(submitted).toEqual([]);
 
-    // Back to Design Area returns to the locked view cleanly.
-    await screen.getByRole("button", { name: "Back to Design Area" }).click();
-    await expect.element(screen.getByRole("button", { name: "Choose Place order" })).toBeDisabled();
-    await userEvent.keyboard("1");
-    expect(submitted).toEqual([]);
-
-    // Confirming from the revealed card submits once.
-    await screen.getByRole("button", { name: "Show card" }).click();
-    await screen.getByRole("button", { name: "Place order" }).click();
-    await screen.getByRole("button", { name: "Confirm" }).click();
+    // Step 1 + Step 2 explicit Confirm submits once.
+    await screen.getByRole("button", { name: "Choose Place order" }).click();
+    await screen.getByRole("button", { name: 'Confirm "Place order"' }).click();
     expect(submitted).toEqual([{ runId: "gate-inline", name: "decision", choice: "Place order" }]);
   });
 
@@ -402,16 +398,18 @@ describe("WorkflowDecisionCards Design Area context (#196)", () => {
       .not.toBeInTheDocument();
     await expect.element(lampTitle).toHaveFocus();
 
-    // Negative case: opening a one-way clickOnly card keeps its confirm controls visible in Tasks.
+    // Opening a one-way clickOnly card ALSO collapses its sidebar duplicate into a 2-line tile,
+    // and the user confirms in 2 clicks right inside Design Area beside the visual proof.
     await screen.getByRole("button", { name: "Place cedar gate order?" }).click();
-    await expect
-      .element(page.getByRole("dialog", { name: "Place cedar gate order?" }))
-      .toBeVisible();
-    expect(gateSection.getAttribute("data-design-collapsed")).toBe("false");
+    const gateDialog = page.getByRole("dialog", { name: "Place cedar gate order?" });
+    await expect.element(gateDialog).toBeVisible();
+    expect(gateSection.getAttribute("data-design-collapsed")).toBe("true");
     expect(gateSection.textContent).toContain("Reviewing in Design Area");
-    await screen.getByRole("button", { name: "Place order" }).click();
-    await expect.element(screen.getByText("Confirm Place order?")).toBeVisible();
-    await screen.getByRole("button", { name: "Confirm" }).click();
+    expect(gateSection.textContent).not.toContain("Charges $240 immediately on confirmation.");
+
+    await gateDialog.getByRole("button", { name: "Choose Place order" }).click();
+    expect(submitted).toEqual([]);
+    await gateDialog.getByRole("button", { name: 'Confirm "Place order"' }).click();
     expect(submitted).toEqual([{ runId: "gate-pay", name: "decision", choice: "Place order" }]);
   });
 });

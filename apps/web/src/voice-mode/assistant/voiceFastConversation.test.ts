@@ -3,10 +3,14 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   createFastConversation,
+  createTagPrefixStreamParser,
   fastConversationInstructions,
   HANDOFF_LINE,
   HELPER_REPLY_LIMIT_MS,
+  readVoiceConverseEventStream,
+  VoiceConverseStreamUnsupportedError,
 } from "./voiceFastConversation";
+import type { HelperTag } from "./callHelper/callHelperTags";
 import { createAppFastConversation } from "./voiceFastConversationHost";
 import { voiceCallContextNote } from "../voiceMessageFormat";
 import type { NarrationLineEnd } from "../voiceNarrationQueue";
@@ -518,5 +522,271 @@ describe("fast conversation", () => {
     appFast.dispose();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe("createTagPrefixStreamParser", () => {
+  it("buffers split leading tags, emits parsed tags on the first spoken char, and streams spoken deltas", () => {
+    const events: string[] = [];
+    const receivedTags: Array<ReadonlyArray<HelperTag>> = [];
+    const deltas: string[] = [];
+    const parser = createTagPrefixStreamParser({
+      onTagsReady: (tags) => {
+        receivedTags.push(tags);
+        events.push(`tags:${tags.length}`);
+      },
+      onSpokenDelta: (delta) => {
+        deltas.push(delta);
+        events.push(`delta:${delta}`);
+      },
+    });
+
+    parser.push('{open "Gar');
+    parser.push('den Fence"}\n  {work in "Garden Fence" "Check hinges"} ');
+    expect(events).toEqual([]);
+
+    parser.push("Opening ");
+    expect(events).toEqual(["tags:2", "delta:Opening "]);
+
+    parser.push("Garden Fence now.");
+    const result = parser.finish();
+    // Idempotent finish does not double-fire onTagsReady.
+    expect(parser.finish()).toEqual(result);
+
+    expect(receivedTags).toEqual([
+      [
+        { kind: "open", ref: "Garden Fence" },
+        { kind: "work-in", thread: "Garden Fence", ref: "Check hinges" },
+      ],
+    ]);
+    expect(deltas).toEqual(["Opening ", "Garden Fence now."]);
+    expect(result.spoken).toBe("Opening Garden Fence now.");
+    expect(result.raw).toBe(
+      '{open "Garden Fence"}\n  {work in "Garden Fence" "Check hinges"} Opening Garden Fence now.',
+    );
+  });
+
+  it("streams plain replies with no tags immediately and handles tag-only / unclosed / trailing-tag replies", () => {
+    const plainDeltas: string[] = [];
+    let plainTagCount = -1;
+    const plain = createTagPrefixStreamParser({
+      onTagsReady: (tags) => {
+        plainTagCount = tags.length;
+      },
+      onSpokenDelta: (delta) => plainDeltas.push(delta),
+    });
+    plain.push("  Rain Chart ");
+    expect(plainTagCount).toBe(0);
+    expect(plainDeltas).toEqual(["Rain Chart "]);
+    plain.push("looks dry.");
+    expect(plain.finish()).toMatchObject({
+      tags: [],
+      spoken: "Rain Chart looks dry.",
+      raw: "  Rain Chart looks dry.",
+    });
+
+    // Tag-only reply ({hold}) emits tags on finish() and never emits spoken deltas.
+    const holdDeltas: string[] = [];
+    const holdTags: Array<ReadonlyArray<HelperTag>> = [];
+    const hold = createTagPrefixStreamParser({
+      onTagsReady: (tags) => holdTags.push(tags),
+      onSpokenDelta: (delta) => holdDeltas.push(delta),
+    });
+    hold.push("{hold}");
+    expect(holdTags).toEqual([]);
+    const holdResult = hold.finish();
+    expect(holdTags).toEqual([[{ kind: "hold" }]]);
+    expect(holdDeltas).toEqual([]);
+    expect(holdResult).toEqual({ raw: "{hold}", tags: [{ kind: "hold" }], spoken: "" });
+
+    // Truncated unclosed tag never leaks into spoken deltas, while raw is kept for post-turn guards.
+    const cutDeltas: string[] = [];
+    const cut = createTagPrefixStreamParser({
+      onSpokenDelta: (delta) => cutDeltas.push(delta),
+    });
+    cut.push('{work new "Porch');
+    expect(cutDeltas).toEqual([]);
+    expect(cut.finish()).toEqual({ raw: '{work new "Porch', tags: [], spoken: "" });
+
+    // Trailing or mid-speech tags are suppressed from spoken deltas without losing full raw text.
+    const midDeltas: string[] = [];
+    const mid = createTagPrefixStreamParser({
+      onSpokenDelta: (delta) => midDeltas.push(delta),
+    });
+    mid.push("Porch Lamp");
+    mid.push("{told R1}");
+    mid.push("is ready.");
+    mid.push(" {ask R2}");
+    expect(mid.finish()).toEqual({
+      raw: "Porch Lamp{told R1}is ready. {ask R2}",
+      tags: [],
+      spoken: "Porch Lamp is ready.",
+    });
+    expect(midDeltas.join("")).toBe("Porch Lamp is ready.");
+  });
+});
+
+describe("readVoiceConverseEventStream & capability-gated streaming", () => {
+  const streamFromChunks = (chunks: ReadonlyArray<string>, status = 200) => {
+    const encoder = new TextEncoder();
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      }),
+      { status, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+
+  it("parses chunked SSE frames with heartbeats and raw NDJSON frames", async () => {
+    const doneResult = { ...answer(""), text: "Porch Lamp is bright." };
+    const deltas: string[] = [];
+    const sse = streamFromChunks([
+      ": ping\n\n",
+      `data: {"type":"delta","text":"Porch "}\n\n`,
+      `data: {"type":"del`,
+      `ta","text":"Lamp is bright."}\n\n`,
+      `data: ${JSON.stringify({ type: "done", result: doneResult })}\n\n`,
+    ]);
+    expect(await readVoiceConverseEventStream(sse, { onDelta: (d) => deltas.push(d) })).toEqual(
+      doneResult,
+    );
+    expect(deltas).toEqual(["Porch ", "Lamp is bright."]);
+
+    const ndjsonDeltas: string[] = [];
+    const ndjson = streamFromChunks([
+      `{"type":"delta","text":"Rain Chart."}\n`,
+      `${JSON.stringify({ type: "done", result: doneResult })}\n`,
+    ]);
+    expect(
+      await readVoiceConverseEventStream(ndjson, { onDelta: (d) => ndjsonDeltas.push(d) }),
+    ).toEqual(doneResult);
+    expect(ndjsonDeltas).toEqual(["Rain Chart."]);
+
+    await expect(readVoiceConverseEventStream(streamFromChunks([], 404))).rejects.toMatchObject({
+      _tag: "VoiceConverseStreamUnsupportedError",
+      status: 404,
+    });
+    await expect(
+      readVoiceConverseEventStream(
+        streamFromChunks([`data: {"type":"error","detail":"session closed"}\n\n`]),
+      ),
+    ).rejects.toThrow("session closed");
+  });
+
+  it("uses converseStream only when voiceConverseStream === 1 and falls back transparently otherwise", async () => {
+    const streamed: string[] = [];
+    const buffered: string[] = [];
+    const tagsReady: Array<readonly [string, ReadonlyArray<HelperTag>]> = [];
+    const spokenDeltas: Array<readonly [string, string]> = [];
+    const perTurnDeltas: string[] = [];
+    const started: string[] = [];
+    let clock = 0;
+
+    const capabilitiesByEnv: Record<string, { readonly voiceConverseStream?: number }> = {
+      "env-stream": { voiceConverseStream: 1 },
+      "env-legacy": {},
+      "env-404": { voiceConverseStream: 1 },
+    };
+
+    const fast = createFastConversation({
+      capabilities: (envId) => capabilitiesByEnv[envId],
+      converse: (envId, payload) => {
+        buffered.push(`${envId}:${payload.utterance}`);
+        return Promise.resolve({ ...answer(""), text: "Buffered rain chart reply." });
+      },
+      converseStream: async (envId, payload, _signal, { onDelta }) => {
+        streamed.push(`${envId}:${payload.utterance}`);
+        if (envId === "env-404") {
+          throw new VoiceConverseStreamUnsupportedError({ status: 404 });
+        }
+        onDelta('{work new "Porch');
+        onDelta(' Lamp"} Starting ');
+        onDelta("Porch Lamp.");
+        return {
+          ...answer(""),
+          text: '{work new "Porch Lamp"} Starting Porch Lamp.',
+        };
+      },
+      setSession: () => Promise.resolve(),
+      bindStatus: () => async () => null,
+      speaker: { speak: () => Promise.resolve(), stop: () => {} },
+      newId: () => `id-${++clock}`,
+      now: () => ++clock,
+      wallClock: () => Date.parse("2026-12-15T21:14:00.000Z"),
+      timeZone: "America/New_York",
+      onTagsReady: (callId, tags) => tagsReady.push([callId, tags]),
+      onSpokenDelta: (callId, delta) => spokenDeltas.push([callId, delta]),
+      callHelper: () => ({
+        start: (input) => {
+          started.push(input.text);
+          return Promise.resolve("thread-porch");
+        },
+        send: () => Promise.resolve(),
+        open: () => {},
+        threads: () => [],
+        latestReply: () => null,
+        close: () => {},
+      }),
+    });
+
+    fast.sync({
+      calls: [
+        {
+          callId: "c-stream",
+          environmentId: "env-stream",
+          threadId: "thread-1",
+          title: "Garden plan",
+          muted: false,
+          helper: true,
+        },
+        {
+          callId: "c-legacy",
+          environmentId: "env-legacy",
+          threadId: "thread-2",
+          title: "Rain Chart",
+          muted: false,
+          helper: true,
+        },
+        {
+          callId: "c-404",
+          environmentId: "env-404",
+          threadId: "thread-3",
+          title: "Porch Lamp",
+          muted: false,
+          helper: true,
+        },
+      ],
+      micCallId: "c-stream",
+    });
+
+    expect(
+      await fast.converse("c-stream", "Start a Porch Lamp check", {
+        onSpokenDelta: (delta) => perTurnDeltas.push(delta),
+      }),
+    ).toBe("answered");
+    expect(streamed).toEqual(["env-stream:Start a Porch Lamp check"]);
+    expect(buffered).toEqual([]);
+    expect(tagsReady).toEqual([["c-stream", [{ kind: "work-new", ref: "Porch Lamp" }]]]);
+    expect(spokenDeltas).toEqual([
+      ["c-stream", "Starting "],
+      ["c-stream", "Porch Lamp."],
+    ]);
+    expect(perTurnDeltas).toEqual(["Starting ", "Porch Lamp."]);
+    expect(started).toHaveLength(1);
+
+    // Older server without voiceConverseStream === 1 skips stream endpoint entirely.
+    expect(await fast.converse("c-legacy", "Will it rain")).toBe("answered");
+    expect(streamed).toEqual(["env-stream:Start a Porch Lamp check"]);
+    expect(buffered).toEqual(["env-legacy:Will it rain"]);
+
+    // Server returning 404 before any delta falls back transparently to buffered converse.
+    expect(await fast.converse("c-404", "Check the bulb")).toBe("answered");
+    expect(streamed).toEqual(["env-stream:Start a Porch Lamp check", "env-404:Check the bulb"]);
+    expect(buffered).toEqual(["env-legacy:Will it rain", "env-404:Check the bulb"]);
   });
 });

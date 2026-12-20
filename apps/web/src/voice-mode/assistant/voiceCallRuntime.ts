@@ -1,3 +1,4 @@
+import type { NarrationLane } from "../recording/types";
 import type {
   CallOrigin,
   VoiceActionPort,
@@ -21,6 +22,8 @@ export interface VoiceModelReply {
   } | null;
   /** The user asked for quiet (reading, thinking): hold results as badges until their next request. */
   readonly hold?: boolean;
+  /** Narration priority lane; defaults to `helper_reply` (direct answer to the user). */
+  readonly priority?: NarrationLane;
 }
 
 export interface VoiceConversationModel {
@@ -39,6 +42,7 @@ export interface VoiceSpeakerPort {
     text: string,
     signal: AbortSignal,
     onProgress?: (spokenChars: number) => void,
+    priority?: NarrationLane,
   ): Promise<void>;
   stop(callId: string): void;
 }
@@ -111,6 +115,7 @@ export interface VoiceCaptureToken {
 interface HeldResult {
   readonly text: string;
   readonly requestId: string;
+  readonly priority: NarrationLane;
 }
 
 interface Line {
@@ -220,7 +225,13 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
   };
 
   /** Records the line as it is said; held results are recorded only when they finally play. */
-  const say = (callId: string, call: CallState, text: string, result: HeldResult | null = null) => {
+  const say = (
+    callId: string,
+    call: CallState,
+    text: string,
+    result: HeldResult | null = null,
+    priority: NarrationLane = result?.priority ?? "helper_reply",
+  ) => {
     if (speakerCallId !== null && speakerCallId !== callId) silence(speakerCallId, true);
     const abort = new AbortController();
     const line: Line = {
@@ -239,7 +250,7 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
     const progress = (spokenChars: number) => {
       line.spokenChars = Math.max(line.spokenChars, Math.min(spokenChars, text.length));
     };
-    void attempt(() => speaker.speak(callId, text, abort.signal, progress)).then(
+    void attempt(() => speaker.speak(callId, text, abort.signal, progress, priority)).then(
       () => {
         if (abort.signal.aborted || !call.speaking.delete(abort)) return;
         if (result) {
@@ -265,8 +276,13 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
     mark("speech-end", callId);
   };
 
-  const reply = (callId: string, call: CallState, text: string) => {
-    if (audible(callId)) return say(callId, call, text);
+  const reply = (
+    callId: string,
+    call: CallState,
+    text: string,
+    priority: NarrationLane = "helper_reply",
+  ) => {
+    if (audible(callId)) return say(callId, call, text, null, priority);
     call.memory.markUnplayed(call.memory.record({ role: "assistant", text, atMs: now() }));
   };
 
@@ -277,7 +293,7 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
     hooks.onBadge?.(callId, 0);
     for (const result of held) {
       mark("result-spoken", callId, result.requestId);
-      say(callId, call, result.text, result);
+      say(callId, call, result.text, result, result.priority);
     }
   };
 
@@ -289,10 +305,14 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
     call.requests.delete(job.requestId);
     mark("receipt", callId, job.requestId);
     if (job.state === "cancelled") return;
-    const result = { text: describeReceipt(receipt, job.label), requestId: job.requestId };
+    const result: HeldResult = {
+      text: describeReceipt(receipt, job.label),
+      requestId: job.requestId,
+      priority: "requested_readout",
+    };
     if (!audible(callId)) return hold(callId, call, result);
     mark("result-spoken", callId, job.requestId);
-    say(callId, call, result.text, result);
+    say(callId, call, result.text, result, result.priority);
   };
 
   const submit = (callId: string, call: CallState, threadId: string) => {
@@ -338,7 +358,7 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
           speech = `Checking status of ${nameThread(callId, resolved.threadId)}.`;
       }
     }
-    if (speech) reply(callId, call, speech);
+    if (speech) reply(callId, call, speech, answer.priority ?? "helper_reply");
     if (answer.hold) call.holding = true;
   };
 
@@ -515,13 +535,13 @@ export function createVoiceCallRuntime(deps: VoiceCallRuntimeDeps) {
     },
 
     /** Says a line nobody asked for, like news from a thread; held while the call cannot hear. */
-    announce(callId: string, text: string): void {
+    announce(callId: string, text: string, priority: NarrationLane = "worker_summary"): void {
       const call = calls.get(callId);
       if (!call || !text.trim()) return;
-      const result = { text, requestId: newId() };
+      const result: HeldResult = { text, requestId: newId(), priority };
       if (!audible(callId) || call.turn) return hold(callId, call, result);
       mark("result-spoken", callId, result.requestId);
-      say(callId, call, text, result);
+      say(callId, call, text, result, priority);
     },
 
     /** True while the user is talking to the call, their words are handled, or it speaks. */

@@ -8,7 +8,12 @@ import { reconcilePreviewServerSessions, resetPreviewStateForTests } from "~/pre
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { render } from "../../../test/render";
 import { AnchoredToastProvider, ToastProvider } from "../ui/toast";
-import { QuestionDesign } from "./DesignArea";
+import {
+  appendCardNote,
+  CARD_NOTE_APPEND_EVENT,
+  QuestionDesign,
+  type DesignCardNoteDraft,
+} from "./DesignArea";
 import type { DesignCardLink, TurnEntry } from "./designArea.logic";
 import type { ScreenSightRefReader } from "../../voice-mode/screenSight/screenSightBridge";
 
@@ -43,6 +48,9 @@ function Opener({
   body,
   links,
   oneWay,
+  onConfirmOneWay,
+  reasonRequired,
+  note,
   disabled = false,
   onOpenFileLink,
   screenSightReader,
@@ -55,6 +63,9 @@ function Opener({
   body?: string | null;
   links?: ReadonlyArray<DesignCardLink>;
   oneWay?: boolean;
+  onConfirmOneWay?: (value: string, reason: string) => void;
+  reasonRequired?: ReadonlyArray<string>;
+  note?: DesignCardNoteDraft;
   disabled?: boolean;
   onOpenFileLink?: (path: string) => Promise<boolean>;
   screenSightReader?: ScreenSightRefReader;
@@ -94,6 +105,9 @@ function Opener({
           body={body}
           links={links}
           oneWay={oneWay}
+          onConfirmOneWay={onConfirmOneWay}
+          reasonRequired={reasonRequired}
+          note={note}
           onOpenFileLink={onOpenFileLink}
           screenSightReader={screenSightReader}
           onJumpToOriginThread={onJumpToOriginThread}
@@ -610,14 +624,14 @@ it("shows card links, keeps card body above earlier pictures, and explains one-w
     .element(page.getByText("This link is a local file T3 can't open here."))
     .toBeVisible();
 
-  // Body stays visible above the earlier thread picture.
+  // Visual proof stays at the top above the card body and choices.
   const bodyEl = area.element().querySelector<HTMLElement>("[data-design-card-body]");
   const heroEl = area.element().querySelector<HTMLElement>("[data-design-shown-hero]");
   expect(bodyEl).not.toBeNull();
   expect(heroEl).not.toBeNull();
   await expect.element(area.getByText(cardBody)).toBeVisible();
-  expect(bodyEl!.getBoundingClientRect().bottom).toBeLessThanOrEqual(
-    heroEl!.getBoundingClientRect().top + 1,
+  expect(heroEl!.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    bodyEl!.getBoundingClientRect().top + 1,
   );
 
   // One-way reason line shows and choices stay disabled (clicks and number keys do nothing).
@@ -1009,6 +1023,17 @@ it("plays the card's own film and sound in place, and keys inside them never ans
     [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
   };
   await page.viewport(1280, 800);
+  // Airgapped runners fail `example.com` media loads quickly; keep the test elements mounted so
+  // the player attribute and keyboard-isolation checks stay deterministic.
+  const suppressOfflineMediaError = (event: Event) => {
+    if (event.target instanceof HTMLMediaElement) {
+      event.stopPropagation();
+    }
+  };
+  window.addEventListener("error", suppressOfflineMediaError, true);
+  using _mediaErrorGuard = {
+    [Symbol.dispose]: () => window.removeEventListener("error", suppressOfflineMediaError, true),
+  };
   const links: DesignCardLink[] = [
     { label: "Garden film", url: "https://example.com/clips/garden.mp4" },
     { label: "Bell sound", url: "https://example.com/sound/bell.wav" },
@@ -1057,4 +1082,134 @@ it("says when a card names no proof, offers its linked thread, and keeps earlier
   await screen.rerender(<Opener {...props} body="Ship it?" />);
   expect(area.element().querySelector("[data-design-proof]")).toBeNull();
   expect(props.onPick).not.toHaveBeenCalled();
+});
+
+it("arms and confirms a one-way decision in 2 clicks inside Design Area while blocking keys and Recommended styling", async () => {
+  const props = setup();
+  const confirmed: Array<{ value: string; reason: string }> = [];
+  await using screen = await render(
+    <Opener
+      {...props}
+      oneWay
+      onConfirmOneWay={(value, reason) => confirmed.push({ value, reason })}
+      body="Replaces the porch lamp fixture for the autumn tour."
+    />,
+  );
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+
+  // Neutrality: never show Suggested styling even when option 1 includes (Recommended).
+  await expect.element(area.getByText("Suggested")).not.toBeInTheDocument();
+  expect(area.element().querySelector("kbd")).toBeNull();
+
+  // Negative case 1: number keys never arm or submit a one-way card.
+  (area.element() as HTMLElement).focus();
+  await userEvent.keyboard("1");
+  await userEvent.keyboard("2");
+  expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+  expect(confirmed).toEqual([]);
+  expect(props.onPick).not.toHaveBeenCalled();
+
+  // Step 1: clicking a choice arms the confirmation bar without submitting.
+  await area.getByRole("button", { name: "Choose Brass" }).click();
+  expect(confirmed).toEqual([]);
+  const confirmBar = area.element().querySelector("[data-design-one-way-confirm]");
+  expect(confirmBar).not.toBeNull();
+  const reasonBox = area.getByLabelText("Reason for Brass");
+  await expect.element(reasonBox).toHaveAttribute("data-card-note-input", "true");
+
+  // Negative case 2: pressing Enter in the reason input never submits, and Cancel disarms cleanly.
+  await reasonBox.fill("Matches the brass mailbox");
+  await userEvent.keyboard("{Enter}");
+  expect(confirmed).toEqual([]);
+  await area.getByRole("button", { name: "Cancel" }).click();
+  expect(area.element().querySelector("[data-design-one-way-confirm]")).toBeNull();
+  expect(confirmed).toEqual([]);
+
+  // Step 1 + Step 2: arm again, add reason, click explicit Confirm button to submit once.
+  await area.getByRole("button", { name: "Choose Green" }).click();
+  await area.getByLabelText("Reason for Green").fill("Blends with the garden hedge");
+  await area.getByRole("button", { name: 'Confirm "Green"' }).click();
+  expect(confirmed).toEqual([{ value: "Green", reason: "Blends with the garden hedge" }]);
+  expect(props.onPick).not.toHaveBeenCalled();
+});
+
+it("switches matched before/after images across Side by side, Flip Before / After, and Zoom while keeping native media seeking", async () => {
+  const props = setup();
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(1280, 800);
+
+  const links: DesignCardLink[] = [
+    { label: "Porch before", url: "https://example.com/porch-before.png" },
+    { label: "Porch after", url: "https://example.com/porch-after.png" },
+  ];
+  await using screen = await render(<Opener {...props} links={links} />);
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+
+  const pair = area.element().querySelector<HTMLElement>("[data-design-evidence-pair]")!;
+  expect(pair).not.toBeNull();
+  expect(pair.dataset.pairMode).toBe("side");
+  expect(pair.querySelectorAll("img")).toHaveLength(2);
+
+  // Flip mode swaps Before and After in place inside one frame.
+  await area.getByRole("button", { name: "Flip Before / After" }).click();
+  expect(pair.dataset.pairMode).toBe("flip");
+  expect(pair.querySelectorAll("img")).toHaveLength(1);
+  await expect.element(area.getByRole("button", { name: "Show before" })).toBeVisible();
+  await area.getByRole("button", { name: "Show before" }).click();
+  await expect.element(area.getByRole("button", { name: "Show after" })).toBeVisible();
+
+  // Zoom mode renders natural uncropped pixel sizing inside a scroll frame.
+  await area.getByRole("button", { name: "Zoom" }).click();
+  expect(pair.dataset.pairMode).toBe("zoom");
+  expect(pair.querySelectorAll("[data-design-zoom-frame]")).toHaveLength(2);
+  expect(
+    Array.from(pair.querySelectorAll("img")).every(
+      (img) => img.dataset.designImageFit === "natural",
+    ),
+  ).toBe(true);
+
+  // Negative case: a matched video pair does not show image Flip/Zoom controls and keeps native seeking.
+  await screen.rerender(
+    <Opener
+      {...props}
+      links={[
+        { label: "Garden before", url: "https://example.com/garden-before.mp4" },
+        { label: "Garden after", url: "https://example.com/garden-after.mp4" },
+      ]}
+    />,
+  );
+  const videoPair = area.element().querySelector<HTMLElement>("[data-design-evidence-pair]")!;
+  expect(videoPair.querySelector("[data-design-pair-mode]")).toBeNull();
+  expect(videoPair.querySelectorAll("video")).toHaveLength(2);
+});
+
+it("appends spoken card-note events into the open Design Area draft without ever answering", async () => {
+  const props = setup();
+  await using screen = await render(<Opener {...props} />);
+  await screen.getByRole("button", { name: "Garden lamps" }).click();
+  const area = page.getByRole("dialog", { name: QUESTION });
+
+  const input = area.getByLabelText("Change something");
+  await expect.element(input).toHaveAttribute("data-card-note-input", "true");
+
+  // Dispatching the window card-note event targeting the open card appends without submitting.
+  window.dispatchEvent(
+    new CustomEvent(CARD_NOTE_APPEND_EVENT, {
+      detail: { cardKey: null, text: "Check if warm white bulbs fit." },
+    }),
+  );
+  await expect.element(input).toHaveValue("Check if warm white bulbs fit.");
+  expect(props.onPick).not.toHaveBeenCalled();
+  expect(props.onNext).not.toHaveBeenCalled();
+
+  // Negative case 1: empty/whitespace note is ignored.
+  expect(appendCardNote(null, "   ")).toBe(false);
+  // Negative case 2: a foreign card key does not touch this open card.
+  expect(appendCardNote("other-card-key", "Wrong card note")).toBe(false);
+  await expect.element(input).toHaveValue("Check if warm white bulbs fit.");
 });

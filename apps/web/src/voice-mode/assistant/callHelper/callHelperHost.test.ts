@@ -9,6 +9,7 @@ import { everythingRefOf } from "../../voiceCallIntents";
 import { createCallHelper, type ThreadSettled } from "./callHelper";
 import {
   boardThreads,
+  createCallHelperTaskNav,
   createThreadWatchers,
   extractPendingQuestionDetails,
   formatWorkflowDecisionCard,
@@ -28,6 +29,8 @@ import {
   watchTurnWith,
 } from "./callHelperHost";
 import { workflowDecisionCards } from "../../../components/everything-requests/workflowDecisionCards.logic";
+import type { TriageItem } from "../../../components/everything-requests/triageQueue.logic";
+import { useDesignAreaStore } from "../../../designAreaStore";
 import { BRIEF_VOICE_TEXT_HINT } from "../../voiceMessageFormat";
 import { SECOND_LOOK_HEADER, secondLookRuns } from "./callHelperSecondLook";
 
@@ -1559,5 +1562,86 @@ describe("pending task details and durable decision cards (#269)", () => {
     expect(oneWayCard?.taskDetails).toContain(
       "Answer mode: Click-only in Tasks (needs your click on the card)",
     );
+  });
+
+  it("createCallHelperTaskNav opens tasks in Design Area, runs Guided Triage, and reports active card state", () => {
+    useDesignAreaStore.getState().close();
+    useDesignAreaStore.getState().publishQueue([]);
+    const queue: TriageItem[] = [
+      {
+        key: "env\u0000run-lamp\u0000decision",
+        source: "workflow",
+        title: "Porch Lamp",
+        name: "Porch Lamp",
+        ownerTitle: null,
+        ownerThread: null,
+        thread: null,
+        target: {
+          kind: "workflow",
+          environmentId: "env",
+          runId: "run-lamp",
+          waitName: "decision",
+          key: "env\u0000run-lamp\u0000decision",
+        },
+        askedAt: "2026-06-15T10:00:00.000Z",
+        clickOnly: false,
+        urgent: true,
+        blocks: 0,
+        score: 70,
+        labels: ["Urgent", "Quick pick"],
+      },
+      {
+        key: "env\u0000run-fence\u0000decision",
+        source: "workflow",
+        title: "Garden Fence",
+        name: "Garden Fence",
+        ownerTitle: null,
+        ownerThread: null,
+        thread: null,
+        target: {
+          kind: "workflow",
+          environmentId: "env",
+          runId: "run-fence",
+          waitName: "decision",
+          key: "env\u0000run-fence\u0000decision",
+        },
+        askedAt: "2026-06-15T11:00:00.000Z",
+        clickOnly: false,
+        urgent: false,
+        blocks: 0,
+        score: 30,
+        labels: ["Quick pick"],
+      },
+    ];
+    let panelOpens = 0;
+    const nav = createCallHelperTaskNav({
+      getQueue: () => queue,
+      ensureTasksPanelOpen: () => {
+        panelOpens += 1;
+      },
+    });
+
+    expect(nav.canOpenTask("highest leverage")).toBe(true);
+    expect(nav.canOpenTask("Solar Roof")).toBe(false);
+
+    const opened = nav.openTask("highest leverage");
+    expect(opened).toMatchObject({ ok: true, title: "Porch Lamp", badge: "Urgent" });
+    expect(panelOpens).toBe(1);
+    expect(useDesignAreaStore.getState().target?.key).toBe("env\u0000run-lamp\u0000decision");
+
+    const started = nav.startTriage();
+    expect(started).toMatchObject({ ok: true, title: "Porch Lamp", position: 1, total: 2 });
+    expect(nav.activeTaskCard()).toMatchObject({
+      title: "Porch Lamp",
+      triageActive: true,
+      position: 1,
+      total: 2,
+      badge: "Urgent",
+    });
+
+    const next = nav.nextTask();
+    expect(next).toMatchObject({ ok: true, title: "Garden Fence", position: 2, total: 2 });
+    useDesignAreaStore.getState().close();
+    useDesignAreaStore.getState().publishQueue([]);
   });
 });

@@ -204,19 +204,30 @@ export function LookPicture({
 
 const PANEL = "[data-right-panel-surface-content]";
 
+/**
+ * The Tasks panel a Design Area sits beside. Without an opener (a voice or link open) it is the
+ * panel on screen, if any; with neither, the area fills the main view.
+ */
+function panelFor(from: HTMLElement | null | undefined): Element | null {
+  const own = from?.closest(PANEL) ?? null;
+  if (own || typeof document === "undefined") return own;
+  return (from?.ownerDocument ?? document).querySelector(PANEL);
+}
+
 /** The chat space beside the Tasks panel as `top,right`; zeros fill the window, as on a phone. */
-function chatSpace(from: HTMLElement) {
-  const view = from.ownerDocument.defaultView;
-  const panel = from.closest(PANEL)?.getBoundingClientRect();
+function chatSpace(from: HTMLElement | null | undefined) {
+  const view = from?.ownerDocument.defaultView ?? (typeof window === "undefined" ? null : window);
+  const panel = panelFor(from)?.getBoundingClientRect();
   if (!view || !panel || view.innerWidth < 640 || panel.left < 320) return "0,0";
   return `${Math.round(panel.top)},${Math.round(view.innerWidth - panel.left)}`;
 }
 
-export function useChatSpace(from: HTMLElement) {
+export function useChatSpace(from?: HTMLElement | null) {
   const space = useSyncExternalStore(
     (onChange) => {
-      const view = from.ownerDocument.defaultView;
-      const panel = from.closest(PANEL);
+      const view =
+        from?.ownerDocument.defaultView ?? (typeof window === "undefined" ? null : window);
+      const panel = panelFor(from);
       view?.addEventListener("resize", onChange);
       const stop = panel ? observeResize(panel, onChange) : undefined;
       return () => {
